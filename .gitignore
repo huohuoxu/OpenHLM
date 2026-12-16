@@ -392,3 +392,6 @@ cython_debug/
 *_demonstration
 *.o
 OrinVideoSender*
+# Isaac Sim G1 EDU U8 + Revo2 assets/outputs (large generated binaries)
+src/isaac_sim4OpenHLM/outputs/
+src/isaac_sim4OpenHLM/assets/**/payloads/geometries.usd
