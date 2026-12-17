@@ -15,10 +15,12 @@ import tyro
 
 import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
+import openpi.models.pi0_dual_config as pi0_dual_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.g1_brainco_policy as g1_brainco_policy
 import openpi.policies.g1_policy as g1_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
@@ -96,6 +98,8 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
+    # Optional multi-repo domain sampling weights (e.g., {"xuyan/g1_brainco_wbt46": 0.75, ...}).
+    repo_weights: dict[str, float] | None = None
 
 
 class GroupFactory(Protocol):
@@ -132,6 +136,7 @@ class ModelTransformFactory(GroupFactory):
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
+                            discrete_state_dims=getattr(model_config, "discrete_state_dims", None),
                         ),
                         _transforms.PadStatesAndActions(model_config.action_dim),
                     ],
@@ -441,6 +446,59 @@ class LeRobotG1DataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotG1BraincoDataConfig(DataConfigFactory):
+    """Data config for Unitree G1 + BrainCo 6-DoF dual-expert VLA (46-D layout + sample-level action_loss_mask)."""
+
+    repo_weights: dict[str, float] | None = None
+    use_delta_joint_actions: bool = False
+    use_first_action_delta: bool = False
+    use_quantile_norm: bool = True
+    output_u8_44d: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/head_image_left": "head_image_left",
+                        "observation/left_wrist_image": "left_wrist_image",
+                        "observation/right_wrist_image": "right_wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "action_loss_mask": "action_loss_mask",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[g1_brainco_policy.G1BraincoInputs(model_type=model_config.model_type)],
+            outputs=[g1_brainco_policy.G1BraincoOutputs(output_u8_44d=self.output_u8_44d)],
+        )
+
+        if self.use_delta_joint_actions:
+            # Delta only on body joints (arms 7+7, legs 6+6, waist 3); keep grasp proxies, root, and 12D hands absolute
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1, 15, -3, -12)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask, use_first_action=self.use_first_action_delta)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask, use_first_action=self.use_first_action_delta)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repo_weights=self.repo_weights,
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            use_quantile_norm=self.use_quantile_norm,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -578,6 +636,14 @@ class TrainConfig:
     #   - Keys containing "action_out_proj"
     # This allows training the action expert from scratch while keeping other weights pretrained.
     random_init_action_expert: bool = False
+
+    # Dual-Action-Expert (Pi0DualConfig) training stage & layered learning-rate controls.
+    training_stage: Literal["joint", "hand_warmup"] = "joint"
+    init_source: Literal["openhlm", "dual_ckpt", "pi05_base"] | None = None
+    lr_mult_vlm: float = 0.1
+    lr_mult_body: float = 0.5
+    lr_mult_hand: float = 1.0
+    freeze_vision_tower: bool = False
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
@@ -891,6 +957,211 @@ _CONFIGS = [
         pytorch_weight_path="~/.cache/openpi/openpi-assets/checkpoints/pi05_base_pytorch",
         num_train_steps=30_000,
         save_interval=10_000,
+    ),
+    #
+    # Unitree G1 + BrainCo Revo2 Dual-Action-Expert (Body 34D + Hand 12D) two-stage configs.
+    #
+    TrainConfig(
+        name="brainco_dual_s1_openhlm",
+        model=pi0_dual_config.Pi0DualConfig(
+            pi05=True,
+            action_dim=46,
+            body_action_dim=34,
+            hand_action_dim=12,
+            discrete_state_dims=34,
+            action_horizon=50,
+            discrete_state_input=True,
+            hand_expert_variant="gemma_300m",
+            hand_init="copy_body",
+            hand_state_token=True,
+            loss_weight_body=0.0,
+            loss_weight_hand=1.0,
+        ),
+        data=LeRobotG1BraincoDataConfig(
+            repo_id="xuyan/g1_brainco_wbt46",
+            repo_weights={
+                "xuyan/g1_brainco_wbt46": 0.50,
+                "xuyan/g1_brainco_tabletop46": 0.50,
+            },
+            assets=AssetsConfig(
+                assets_dir="./assets/brainco_dual_shared",
+                asset_id="g1_brainco_mix46",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            use_delta_joint_actions=False,
+        ),
+        training_stage="hand_warmup",
+        init_source="openhlm",
+        lr_mult_vlm=0.0,
+        lr_mult_body=0.0,
+        lr_mult_hand=1.0,
+        batch_size=128,
+        num_workers=12,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=1e-4,
+            decay_steps=10_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        pytorch_weight_path="../../checkpoints/12tasks_12full-teleop",
+        num_train_steps=10_000,
+        save_interval=2_000,
+        eval_interval=200,
+        enable_gradient_checkpointing=False,
+    ),
+    TrainConfig(
+        name="brainco_dual_s2_openhlm",
+        model=pi0_dual_config.Pi0DualConfig(
+            pi05=True,
+            action_dim=46,
+            body_action_dim=34,
+            hand_action_dim=12,
+            discrete_state_dims=34,
+            action_horizon=50,
+            discrete_state_input=True,
+            hand_expert_variant="gemma_300m",
+            hand_init="copy_body",
+            hand_state_token=True,
+            loss_weight_body=1.0,
+            loss_weight_hand=1.0,
+        ),
+        data=LeRobotG1BraincoDataConfig(
+            repo_id="xuyan/g1_brainco_wbt46",
+            repo_weights={
+                "xuyan/g1_brainco_wbt46": 0.75,
+                "xuyan/g1_brainco_tabletop46": 0.25,
+            },
+            assets=AssetsConfig(
+                assets_dir="./assets/brainco_dual_shared",
+                asset_id="g1_brainco_mix46",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            use_delta_joint_actions=False,
+        ),
+        training_stage="joint",
+        init_source="dual_ckpt",
+        lr_mult_vlm=0.1,
+        lr_mult_body=0.5,
+        lr_mult_hand=1.0,
+        batch_size=128,
+        num_workers=12,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=1e-4,
+            decay_steps=30_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_run/10000",
+        num_train_steps=30_000,
+        save_interval=5_000,
+        eval_interval=500,
+        enable_gradient_checkpointing=False,
+    ),
+    TrainConfig(
+        name="brainco_dual_s2_lowvram",
+        model=pi0_dual_config.Pi0DualConfig(
+            pi05=True,
+            action_dim=46,
+            body_action_dim=34,
+            hand_action_dim=12,
+            discrete_state_dims=34,
+            action_horizon=50,
+            discrete_state_input=True,
+            hand_expert_variant="gemma_300m",
+            hand_init="copy_body",
+            hand_state_token=True,
+            loss_weight_body=1.0,
+            loss_weight_hand=1.0,
+        ),
+        data=LeRobotG1BraincoDataConfig(
+            repo_id="xuyan/g1_brainco_wbt46",
+            repo_weights={
+                "xuyan/g1_brainco_wbt46": 0.75,
+                "xuyan/g1_brainco_tabletop46": 0.25,
+            },
+            assets=AssetsConfig(
+                assets_dir="./assets/brainco_dual_shared",
+                asset_id="g1_brainco_mix46",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            use_delta_joint_actions=False,
+        ),
+        training_stage="joint",
+        init_source="dual_ckpt",
+        lr_mult_vlm=0.1,
+        lr_mult_body=0.5,
+        lr_mult_hand=1.0,
+        freeze_vision_tower=True,
+        use_8bit_adam=True,
+        batch_size=16,
+        num_workers=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=1e-4,
+            decay_steps=30_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_run/10000",
+        num_train_steps=30_000,
+        save_interval=5_000,
+        eval_interval=500,
+        enable_gradient_checkpointing=True,
+    ),
+    TrainConfig(
+        name="brainco_dual_pi05base",
+        model=pi0_dual_config.Pi0DualConfig(
+            pi05=True,
+            action_dim=46,
+            body_action_dim=34,
+            hand_action_dim=12,
+            discrete_state_dims=34,
+            action_horizon=50,
+            discrete_state_input=True,
+            hand_expert_variant="gemma_300m",
+            hand_init="copy_body",
+            hand_state_token=True,
+            loss_weight_body=1.0,
+            loss_weight_hand=1.0,
+        ),
+        data=LeRobotG1BraincoDataConfig(
+            repo_id="xuyan/g1_brainco_wbt46",
+            repo_weights={
+                "xuyan/g1_brainco_wbt46": 0.75,
+                "xuyan/g1_brainco_tabletop46": 0.25,
+            },
+            assets=AssetsConfig(
+                assets_dir="./assets/brainco_dual_shared",
+                asset_id="g1_brainco_mix46",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            use_delta_joint_actions=False,
+        ),
+        training_stage="joint",
+        init_source="pi05_base",
+        lr_mult_vlm=0.1,
+        lr_mult_body=0.5,
+        lr_mult_hand=1.0,
+        batch_size=128,
+        num_workers=12,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=1e-4,
+            decay_steps=30_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        pytorch_weight_path="~/.cache/openpi/openpi-assets/checkpoints/pi05_base_pytorch",
+        num_train_steps=30_000,
+        save_interval=5_000,
+        eval_interval=500,
+        enable_gradient_checkpointing=False,
     ),
     #
     # Fine-tuning Aloha configs.

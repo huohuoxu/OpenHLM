@@ -266,6 +266,7 @@ class AbsoluteActions(DataTransformFn):
 class TokenizePrompt(DataTransformFn):
     tokenizer: _tokenizer.PaligemmaTokenizer
     discrete_state_input: bool = False
+    discrete_state_dims: int | None = None
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
@@ -274,6 +275,8 @@ class TokenizePrompt(DataTransformFn):
         if self.discrete_state_input:
             if (state := data.get("state", None)) is None:
                 raise ValueError("State is required.")
+            if self.discrete_state_dims is not None:
+                state = state[..., : self.discrete_state_dims]
         else:
             state = None
 
@@ -352,6 +355,10 @@ class PadStatesAndActions(DataTransformFn):
         data["state"] = pad_to_dim(data["state"], self.model_action_dim, axis=-1)
         if "actions" in data:
             data["actions"] = pad_to_dim(data["actions"], self.model_action_dim, axis=-1)
+        if "action_loss_mask" in data and data["action_loss_mask"] is not None:
+            data["action_loss_mask"] = pad_to_dim(
+                data["action_loss_mask"], self.model_action_dim, axis=-1, value=0.0
+            )
         return data
 
 

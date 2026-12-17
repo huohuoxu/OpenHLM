@@ -127,10 +127,136 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+class WeightedMultiLeRobotDataset(Dataset[dict]):
+    """Concatenation of multiple LeRobot datasets with domain-level sampling weights (e.g., WBT + Tabletop)."""
+
+    def __init__(
+        self,
+        repo_weights: dict[str, float],
+        action_horizon: int,
+        action_sequence_keys: Sequence[str],
+        prompt_from_task: bool,
+    ):
+        if not repo_weights:
+            raise ValueError("repo_weights must be non-empty.")
+        self.repo_weights = dict(repo_weights)
+        self.sub_datasets: list[Dataset] = []
+        self.offsets: list[int] = [0]
+        self.lengths: list[int] = []
+        raw_weights: list[float] = []
+
+        for repo_id, weight in self.repo_weights.items():
+            if weight <= 0:
+                continue
+            meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+            ds: Dataset = lerobot_dataset.LeRobotDataset(
+                repo_id,
+                delta_timestamps={
+                    key: [t / meta.fps for t in range(action_horizon)] for key in action_sequence_keys
+                },
+            )
+            if prompt_from_task:
+                ds = TransformedDataset(ds, [_transforms.PromptFromLeRobotTask(meta.tasks)])
+            n_i = len(ds)
+            if n_i == 0:
+                raise ValueError(f"Sub-dataset {repo_id} is empty.")
+            self.sub_datasets.append(ds)
+            self.lengths.append(n_i)
+            self.offsets.append(self.offsets[-1] + n_i)
+            raw_weights.append(float(weight))
+
+        total_w = sum(raw_weights)
+        self.domain_probs = [w / total_w for w in raw_weights]
+        logging.info(
+            "WeightedMultiLeRobotDataset initialized: repos=%s, lengths=%s, probs=%s",
+            list(self.repo_weights.keys()),
+            self.lengths,
+            [round(p, 4) for p in self.domain_probs],
+        )
+
+    def __len__(self) -> int:
+        return self.offsets[-1]
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        idx = index.__index__()
+        if idx < 0:
+            idx += len(self)
+        # Binary/linear scan over small K (typically 2-4 domains)
+        for i in range(len(self.sub_datasets)):
+            if idx < self.offsets[i + 1]:
+                return self.sub_datasets[i][idx - self.offsets[i]]
+        raise IndexError(f"Index {idx} out of range for WeightedMultiLeRobotDataset of length {len(self)}")
+
+
+class DistributedDomainWeightedSampler(torch.utils.data.Sampler[int]):
+    """Two-stage hierarchical domain-weighted sampler supporting both single-GPU and multi-GPU DDP.
+
+    Draws domain index `i` with probability `domain_probs[i]` and uniform frame index within domain `i`,
+    so exact domain mixture ratios (e.g., 50/50 in Stage 1, 75/25 in Stage 2) hold regardless of raw frame counts.
+    """
+
+    def __init__(
+        self,
+        multi_ds: WeightedMultiLeRobotDataset,
+        *,
+        num_replicas: int = 1,
+        rank: int = 0,
+        seed: int = 0,
+    ):
+        self.offsets = list(multi_ds.offsets)
+        self.lengths = list(multi_ds.lengths)
+        self.probs = torch.tensor(multi_ds.domain_probs, dtype=torch.float64)
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.seed = seed
+        self.epoch = 0
+        total_len = len(multi_ds)
+        self.num_samples = (total_len // self.num_replicas)
+        self.total_size = self.num_samples * self.num_replicas
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __iter__(self) -> Iterator[int]:
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+        domain_choices = torch.multinomial(self.probs, self.total_size, replacement=True, generator=g)
+        indices = torch.empty(self.total_size, dtype=torch.int64)
+        for dom_i, (off, length) in enumerate(zip(self.offsets[:-1], self.lengths, strict=True)):
+            mask = domain_choices == dom_i
+            cnt = int(mask.sum().item())
+            if cnt > 0:
+                local_idx = torch.randint(0, length, (cnt,), generator=g, dtype=torch.int64)
+                indices[mask] = off + local_idx
+        rank_indices = indices[self.rank : self.total_size : self.num_replicas]
+        return iter(rank_indices.tolist())
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+def _unwrap_weighted_multi_dataset(ds: Dataset) -> WeightedMultiLeRobotDataset | None:
+    cur = ds
+    while isinstance(cur, TransformedDataset):
+        cur = cur._dataset  # noqa: SLF001
+    if isinstance(cur, WeightedMultiLeRobotDataset):
+        return cur
+    return None
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    repo_weights = getattr(data_config, "repo_weights", None)
+    if repo_weights:
+        return WeightedMultiLeRobotDataset(
+            repo_weights=repo_weights,
+            action_horizon=action_horizon,
+            action_sequence_keys=data_config.action_sequence_keys,
+            prompt_from_task=data_config.prompt_from_task,
+        )
+
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
@@ -305,18 +431,28 @@ def create_torch_data_loader(
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size
     # For JAX, divide by process count
+    weighted_multi = _unwrap_weighted_multi_dataset(dataset)
     sampler = None
     if framework == "pytorch":
         if torch.distributed.is_initialized():
-            sampler = torch.utils.data.distributed.DistributedSampler(
-                dataset,
-                num_replicas=torch.distributed.get_world_size(),
-                rank=torch.distributed.get_rank(),
-                shuffle=shuffle,
-                drop_last=True,
-            )
-            local_batch_size = batch_size // torch.distributed.get_world_size()
+            world_size = torch.distributed.get_world_size()
+            rank = torch.distributed.get_rank()
+            if weighted_multi is not None and shuffle:
+                sampler = DistributedDomainWeightedSampler(
+                    weighted_multi, num_replicas=world_size, rank=rank, seed=seed
+                )
+            else:
+                sampler = torch.utils.data.distributed.DistributedSampler(
+                    dataset,
+                    num_replicas=world_size,
+                    rank=rank,
+                    shuffle=shuffle,
+                    drop_last=True,
+                )
+            local_batch_size = batch_size // world_size
         else:
+            if weighted_multi is not None and shuffle:
+                sampler = DistributedDomainWeightedSampler(weighted_multi, num_replicas=1, rank=0, seed=seed)
             local_batch_size = batch_size
     else:
         local_batch_size = batch_size // jax.process_count()
@@ -534,6 +670,17 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def set_epoch(self, epoch: int) -> None:
+        if isinstance(self._data_loader, TorchDataLoader):
+            sampler = getattr(self._data_loader.torch_loader, "sampler", None)
+            if sampler is not None and hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+
+    def __len__(self) -> int:
+        if isinstance(self._data_loader, TorchDataLoader):
+            return max(1, len(self._data_loader.torch_loader))
+        return 1
 
     def __iter__(self):
         for batch in self._data_loader:

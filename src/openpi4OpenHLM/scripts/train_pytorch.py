@@ -42,6 +42,8 @@ import tqdm
 import wandb
 
 import openpi.models.pi0_config
+import openpi.models.pi0_dual_config
+import openpi.models_pytorch.pi0_dual_expert_pytorch
 import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
@@ -796,6 +798,24 @@ def evaluate_sample_actions(model, observation, actions, device, num_denoising_s
             mse = F.mse_loss(sampled_actions, gt_actions)
             
             result = {'mse': mse.item()}
+
+            # For Dual-Action-Expert models, also report masked Body MSE and 12-D Hand MSE
+            if isinstance(model_to_eval, openpi.models_pytorch.pi0_dual_expert_pytorch.PI0DualExpertPytorch):
+                bdim = model_to_eval.body_dim
+                hdim = model_to_eval.hand_dim
+                if min_action_dim >= bdim + hdim:
+                    err_b = F.mse_loss(sampled_actions[..., :bdim], gt_actions[..., :bdim], reduction="none")
+                    err_h = F.mse_loss(sampled_actions[..., bdim : bdim + hdim], gt_actions[..., bdim : bdim + hdim], reduction="none")
+                    mask = getattr(observation, "action_loss_mask", None)
+                    if mask is not None:
+                        m = mask.to(device=err_b.device, dtype=torch.float32)
+                        mb = m[:, None, :bdim].expand_as(err_b)
+                        mh = m[:, None, bdim : bdim + hdim].expand_as(err_h)
+                        result["mse_body"] = ((err_b * mb).sum() / mb.sum().clamp_min(1.0)).item()
+                        result["mse_hand"] = ((err_h * mh).sum() / mh.sum().clamp_min(1.0)).item()
+                    else:
+                        result["mse_body"] = err_b.mean().item()
+                        result["mse_hand"] = err_h.mean().item()
             
             # Compute additional MSE metrics when action_prefix is provided
             if action_prefix is not None and inference_delay is not None:
@@ -927,7 +947,12 @@ def train_loop(config: _config.TrainConfig):
         # Update dtype to match pytorch_training_precision
         object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
 
-    model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+    is_dual_expert = isinstance(model_cfg, openpi.models.pi0_dual_config.Pi0DualConfig)
+    if is_dual_expert:
+        model = openpi.models_pytorch.pi0_dual_expert_pytorch.PI0DualExpertPytorch(model_cfg).to(device)
+    else:
+        model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+
     if config.enable_training_compile:
         if hasattr(model, "compile_for_training"):
             model.compile_for_training()
@@ -950,6 +975,22 @@ def train_loop(config: _config.TrainConfig):
     if is_main and torch.cuda.is_available():
         log_memory_usage(device, 0, "after_model_creation")
 
+    # For Dual-Action-Expert models: load initial checkpoint and freeze stage params BEFORE DDP wrapping
+    dual_param_groups = None
+    if is_dual_expert:
+        if config.pytorch_weight_path is not None and not resuming:
+            init_source = config.init_source or "openhlm"
+            logging.info(f"Initializing Dual-Expert from {config.pytorch_weight_path} (init_source={init_source})")
+            model.init_from_checkpoint(config.pytorch_weight_path, init_source=init_source, device=str(device))
+        dual_param_groups = model.configure_trainable_and_param_groups(
+            stage=config.training_stage,
+            peak_lr=config.lr_schedule.peak_lr,
+            lr_mult_vlm=config.lr_mult_vlm,
+            lr_mult_body=config.lr_mult_body,
+            lr_mult_hand=config.lr_mult_hand,
+            freeze_vision_tower=config.freeze_vision_tower,
+        )
+
     # Enable memory optimizations for large-scale training
     if world_size >= 8:
         torch.backends.cudnn.benchmark = True
@@ -968,8 +1009,8 @@ def train_loop(config: _config.TrainConfig):
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
 
-    # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
+    # Load weights from weight_loader if specified (for fine-tuning non-dual models)
+    if (not is_dual_expert) and config.pytorch_weight_path is not None:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
@@ -1027,8 +1068,9 @@ def train_loop(config: _config.TrainConfig):
         logging.info("Using 8-bit Adam optimizer")
         import bitsandbytes as bnb
         
+        optim_params = dual_param_groups if dual_param_groups is not None else model.parameters()
         optim = bnb.optim.AdamW8bit(
-            model.parameters(),
+            optim_params,
             lr=peak_lr,
             betas=(config.optimizer.b1, config.optimizer.b2),
             eps=config.optimizer.eps,
@@ -1042,8 +1084,9 @@ def train_loop(config: _config.TrainConfig):
                     state[k] = v.cpu()
     else:
         logging.info("Using regular AdamW optimizer")
+        optim_params = dual_param_groups if dual_param_groups is not None else model.parameters()
         optim = torch.optim.AdamW(
-            model.parameters(),
+            optim_params,
             lr=peak_lr,
             betas=(config.optimizer.b1, config.optimizer.b2),
             eps=config.optimizer.eps,
@@ -1156,14 +1199,23 @@ def train_loop(config: _config.TrainConfig):
                 pg["lr"] = lr_schedule(global_step, initial_lr)
 
             # Forward pass
-            losses = model(observation, actions)
-            # Ensure losses is a tensor and handle different return types
-            if isinstance(losses, list | tuple):
-                losses = torch.stack(losses)
-            elif not isinstance(losses, torch.Tensor):
-                losses = torch.tensor(losses, device=device, dtype=torch.float32)
+            loss_body_val = None
+            loss_hand_val = None
+            if is_dual_expert:
+                hand_only = config.training_stage == "hand_warmup"
+                loss_dict = model(observation, actions, hand_only_loss=hand_only, return_dict=True)
+                loss = loss_dict["loss"]
+                loss_body_val = float(loss_dict["loss_body"].item())
+                loss_hand_val = float(loss_dict["loss_hand"].item())
+            else:
+                losses = model(observation, actions)
+                # Ensure losses is a tensor and handle different return types
+                if isinstance(losses, list | tuple):
+                    losses = torch.stack(losses)
+                elif not isinstance(losses, torch.Tensor):
+                    losses = torch.tensor(losses, device=device, dtype=torch.float32)
 
-            loss = losses.mean()
+                loss = losses.mean()
 
             # Backward pass
             loss.backward()
@@ -1195,6 +1247,15 @@ def train_loop(config: _config.TrainConfig):
                     "loss": loss.item(),
                     "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
                 }
+                if loss_body_val is not None:
+                    info_dict["loss_body"] = loss_body_val
+                if loss_hand_val is not None:
+                    info_dict["loss_hand"] = loss_hand_val
+                if is_dual_expert:
+                    for pg in optim.param_groups:
+                        gname = pg.get("group_name")
+                        if gname:
+                            info_dict[f"lr_{gname}"] = pg["lr"]
                 
                 # For Muon optimizer, log both learning rates (Muon and AdamW)
                 # Find the first Muon group and first AdamW group
@@ -1256,6 +1317,10 @@ def train_loop(config: _config.TrainConfig):
                     log_msg += f" time={elapsed:.1f}s"
                 else:
                     log_msg = f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e}"
+                    if is_dual_expert and any("loss_body" in info for info in infos):
+                        avg_lb = sum(info.get("loss_body", 0.0) for info in infos) / len(infos)
+                        avg_lh = sum(info.get("loss_hand", 0.0) for info in infos) / len(infos)
+                        log_msg += f" loss_body={avg_lb:.4f} loss_hand={avg_lh:.4f}"
                     if avg_grad_norm is not None:
                         log_msg += f" grad_norm={avg_grad_norm:.2f}"
                     log_msg += f" time={elapsed:.1f}s"
@@ -1269,6 +1334,10 @@ def train_loop(config: _config.TrainConfig):
                         "step": global_step,
                         "time_per_step": elapsed / config.log_interval,
                     }
+                    if is_dual_expert:
+                        for extra_k in ("loss_body", "loss_hand", "lr_vlm", "lr_body", "lr_hand"):
+                            if any(extra_k in info for info in infos):
+                                log_payload[extra_k] = sum(info.get(extra_k, 0.0) for info in infos) / len(infos)
                     
                     # Add learning rate(s) to wandb payload
                     if is_muon_optimizer:
@@ -1369,6 +1438,11 @@ def train_loop(config: _config.TrainConfig):
                         f"sample_mse_10steps={eval_mse_10:.6f} "
                         f"sample_mse_1step={eval_mse_1:.6f} "
                     )
+                    if "mse_body" in eval_result_10:
+                        log_msg += (
+                            f"mse_body_10={eval_result_10['mse_body']:.6f} "
+                            f"mse_hand_10={eval_result_10['mse_hand']:.6f} "
+                        )
                     if eval_mse_rtc is not None:
                         log_msg += f"sample_mse_rtc={eval_mse_rtc:.6f} "
                         if eval_mse_rtc_prefix is not None:
@@ -1386,6 +1460,9 @@ def train_loop(config: _config.TrainConfig):
                             "eval_sample_mse_10steps": eval_mse_10,
                             "eval_sample_mse_1step": eval_mse_1,
                         }
+                        if "mse_body" in eval_result_10:
+                            log_dict["eval_mse_body_10steps"] = eval_result_10["mse_body"]
+                            log_dict["eval_mse_hand_10steps"] = eval_result_10["mse_hand"]
                         if eval_mse_rtc is not None:
                             log_dict["eval_sample_mse_rtc"] = eval_mse_rtc
                             if eval_mse_rtc_prefix is not None:
