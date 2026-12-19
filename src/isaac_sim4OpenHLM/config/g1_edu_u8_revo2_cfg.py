@@ -475,9 +475,18 @@ G1_EDU_U8_REVO2_CFG = ArticulationCfg(
 
 
 def make_camera_cfgs(
-    robot_prim_prefix: str = "{ENV_REGEX_NS}/Robot", width: int = 480, height: int = 360
+    robot_prim_prefix: str = "{ENV_REGEX_NS}/Robot",
+    width: int = 480,
+    height: int = 360,
+    head_width: int | None = None,
+    head_height: int | None = None,
 ) -> dict[str, CameraCfg]:
-    """Attach Isaac Lab CameraCfgs directly to the 3 pre-calibrated USD cameras inside g1_edu_u8_revo2.usda."""
+    """Attach Isaac Lab CameraCfgs directly to the 3 pre-calibrated USD cameras inside g1_edu_u8_revo2.usda.
+
+    `head_camera` models the Orbbec Gemini 335 on the 35-deg head mount (16:9 sensor: 86x55 deg FOV).
+    Pass `head_width=640, head_height=360` (or `1280, 720`) for full 16:9 86x55 deg FOV; defaults to
+    `width, height` for backwards compatibility with uniform-grid callers.
+    """
     base = f"{robot_prim_prefix}/Geometry/pelvis/waist_yaw_link/waist_roll_link/torso_link"
     l_wrist = (
         f"{base}/left_shoulder_pitch_link/left_shoulder_roll_link/left_shoulder_yaw_link/"
@@ -491,8 +500,8 @@ def make_camera_cfgs(
         "head_camera": CameraCfg(
             prim_path=f"{base}/head_camera",
             spawn=None,
-            width=width,
-            height=height,
+            width=head_width if head_width is not None else width,
+            height=head_height if head_height is not None else height,
             data_types=["rgb"],
         ),
         "left_wrist_camera": CameraCfg(

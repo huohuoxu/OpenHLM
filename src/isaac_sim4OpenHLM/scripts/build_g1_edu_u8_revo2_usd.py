@@ -45,10 +45,13 @@ MIMIC_JOINTS = {
 # Identical frame convention to UsdGeom.Camera!
 CAMERA_SPECS = {
     "head_camera": {
+        # Orbbec Gemini 335 on 35-deg 3D-printed head mount (16:9 RGB: 86x55 deg, upright: label down)
         "parent_link": "torso_link",
-        "pos": (0.06, 0.0, 0.46),
-        "quat_wxyz": (0.6515477423451215, 0.2752506903280633, -0.2754699671476764, -0.6510291038951777),
-        "fovy_deg": 45.0,
+        "pos": (0.101633, 0.0, 0.402900),
+        "quat_wxyz": (0.62721138, 0.32650558, -0.32650558, -0.62721138),
+        "fovy_deg": 55.0,
+        "v_aperture_mm": 24.0,
+        "h_aperture_mm": 42.666667,  # 16:9 sensor -> HFOV ~85.6 deg (official Gemini 335: 86 +/- 3 deg)
         "clip": (0.02, 100.0),
     },
     "left_wrist_camera": {
@@ -217,8 +220,8 @@ def main():
 
     # 2. Configure exact 3 calibrated cameras matching MuJoCo MjModel
     print("=== Step 3: Configuring 3 calibrated cameras (head + inward wrists) ===")
-    v_aperture_mm = 24.0
-    h_aperture_mm = 32.0  # 4:3 aspect ratio (640x480 / 480x360)
+    default_v_ap = 24.0
+    default_h_ap = 32.0  # 4:3 aspect ratio for wrist cameras
     for cname, spec in CAMERA_SPECS.items():
         parent_name = spec["parent_link"]
         if parent_name not in links_by_name:
@@ -227,6 +230,8 @@ def main():
         cam_path = parent_path.AppendChild(cname)
         cam_prim = overlay_stage.DefinePrim(cam_path, "Camera")
         cam = UsdGeom.Camera(cam_prim)
+        v_aperture_mm = float(spec.get("v_aperture_mm", default_v_ap))
+        h_aperture_mm = float(spec.get("h_aperture_mm", default_h_ap))
         fovy_rad = math.radians(spec["fovy_deg"])
         focal_mm = v_aperture_mm / (2.0 * math.tan(fovy_rad / 2.0))
         cam.CreateProjectionAttr().Set(UsdGeom.Tokens.perspective)
@@ -277,8 +282,18 @@ def main():
             sp.GetAttribute("inputs:diffuseColor").Set(Gf.Vec3f(0.45, 0.47, 0.51))
             sp.GetAttribute("inputs:metallic").Set(0.55)
             sp.GetAttribute("inputs:roughness").Set(0.28)
-            ms.GetRootLayer().Save()
-            print("  Enhanced g1_silver_metal PBR in payloads/materials.usda")
+        gp = ms.GetPrimAtPath("/Materials/gemini335_glass")
+        if gp.IsValid():
+            gp.GetAttribute("inputs:diffuseColor").Set(Gf.Vec3f(0.03, 0.06, 0.11))
+            gp.GetAttribute("inputs:metallic").Set(0.20)
+            gp.GetAttribute("inputs:roughness").Set(0.08)
+        mp = ms.GetPrimAtPath("/Materials/gemini335_mount_dark")
+        if mp.IsValid():
+            mp.GetAttribute("inputs:diffuseColor").Set(Gf.Vec3f(0.15, 0.16, 0.18))
+            mp.GetAttribute("inputs:metallic").Set(0.05)
+            mp.GetAttribute("inputs:roughness").Set(0.55)
+        ms.GetRootLayer().Save()
+        print("  Enhanced g1_silver_metal + Gemini 335 mount/glass PBR in payloads/materials.usda")
     overlay_stage.GetRootLayer().Save()
     print(f"=== Saved layered USD asset: {overlay_path} ===")
 
