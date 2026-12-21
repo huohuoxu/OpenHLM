@@ -51,10 +51,15 @@ class Pi0DualConfig(Pi0Config):
 
     @override
     def load_pytorch(self, train_config, weight_path: str):
+        import torch
         from openpi.models_pytorch.pi0_dual_expert_pytorch import PI0DualExpertPytorch
 
-        model = PI0DualExpertPytorch(config=self)
-        safetensors.torch.load_model(model, weight_path)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        with torch.device(device):
+            model = PI0DualExpertPytorch(config=self)
+        if device == "cuda" and getattr(self, "dtype", "bfloat16") == "bfloat16":
+            model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
+        safetensors.torch.load_model(model, weight_path, device=device)
         return model
 
     @override

@@ -1,0 +1,52 @@
+{
+  "asset": "Oak Veneer 01",
+  "creator": "Jenelle van Heerden",
+  "asset_url": "https://polyhaven.com/a/oak_veneer_01",
+  "metadata_url": "https://api.polyhaven.com/info/oak_veneer_01",
+  "files_api": "https://api.polyhaven.com/files/oak_veneer_01",
+  "license": "CC0-1.0",
+  "license_url": "https://polyhaven.com/license",
+  "license_text_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+  "source_tile_m": [
+    1.83,
+    1.83
+  ],
+  "source_maps": [
+    {
+      "file": "oak_veneer_01_diff_2k.jpg",
+      "map": "Diffuse",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/oak_veneer_01/oak_veneer_01_diff_2k.jpg",
+      "bytes": 2831117,
+      "md5": "0ad13b8daf8dc00318a437f56e54c484",
+      "sha256": "0718c2e1a209afe6138ccb41d70e1a18cd825d1e73db33ad7cf80806fa9ce5a4"
+    },
+    {
+      "file": "oak_veneer_01_rough_2k.jpg",
+      "map": "Rough",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/oak_veneer_01/oak_veneer_01_rough_2k.jpg",
+      "bytes": 3968436,
+      "md5": "cacab0148320161ceced18ae909e3ada",
+      "sha256": "5c81718ee172299c44e0754fadbe652758b6feed05a8fd88be6efff5aa70ca1e"
+    },
+    {
+      "file": "oak_veneer_01_nor_gl_2k.jpg",
+      "map": "nor_gl",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/oak_veneer_01/oak_veneer_01_nor_gl_2k.jpg",
+      "bytes": 2429019,
+      "md5": "a6b8dd99a4407aa5dd24d5eee25492d3",
+      "sha256": "e74a9d3ddcd86473a21815a28464f4dac4ceb8f86e7f170226dede8ed70d8eb9"
+    }
+  ],
+  "derived_maps": [
+    {
+      "file": "oak_veneer_01_light_oak_2k.jpg",
+      "from": "oak_veneer_01_diff_2k.jpg",
+      "sha256": "0b3fedd4d81f19edec25673412527da88e0bd582142c24f929b23efc480be12e",
+      "description": "Luminance-preserving pale oak finish. sRGB 8-bit median (196,175,147), grain luma coefficients (0.81,0.86,0.90)."
+    }
+  ],
+  "materials": {
+    "factory": "Natural warm oak veneer, metal fastener and frame subsets preserved.",
+    "office": "Satin light oak on the two outer desktop leaves and their edges."
+  }
+}

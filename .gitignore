@@ -398,3 +398,9 @@ src/isaac_sim4OpenHLM/assets/**/payloads/geometries.usd
 
 # OpenHLM 归一化统计产物（按数据集/机器生成，不纳入代码库）
 src/openpi4OpenHLM/assets/
+
+# 保留精简 home 场景中的瓶子网格（1.6 MB），避免被上方 geometries.usd 规则误忽略
+!src/isaac_sim4OpenHLM/assets/humanoid_scene/shared/bottle/source/payloads/geometries.usd
+
+# 本地同步的 SONIC release 权重（大体积二进制，通过 setup_sonic_release_assets.sh 同步）
+src/isaac_sim4OpenHLM/models/

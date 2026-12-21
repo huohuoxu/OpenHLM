@@ -25,7 +25,12 @@ from typing import Any
 
 import numpy as np
 import onnxruntime as ort
+from scipy.spatial.transform import Rotation as ScipyRotation
 import yaml
+
+LOCAL_SONIC_RELEASE_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "models", "sonic_release")
+)
 
 from isaac_sim4OpenHLM.config.g1_edu_u8_revo2_cfg import (
     ISAACLAB_TO_MUJOCO_29,
@@ -175,6 +180,12 @@ def quat_to_euler_rpy(q: np.ndarray) -> np.ndarray:
     return np.array([roll, pitch, yaw], dtype=np.float64)
 
 
+def euler_xyz_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Convert intrinsic XYZ Euler angles (rad) to wxyz quaternion (matches sonic_g1_env.py)."""
+    x, y, z, w = ScipyRotation.from_euler("xyz", [roll, pitch, yaw], degrees=False).as_quat()
+    return quat_unit(np.array([w, x, y, z], dtype=np.float64))
+
+
 def quat_slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
     dot = float(np.dot(q0, q1))
     q1_adj = -q1 if dot < 0.0 else q1
@@ -194,8 +205,9 @@ def quat_slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
 @dataclass
 class SonicWBCConfig:
     policy_variant: str = "sonic_v1_1"  # "sonic_v1_1" | "release" | "low_latency"
-    deploy_root: str = SONIC_DEPLOY_ROOT
+    deploy_root: str = "auto"  # "auto" checks OpenHLM/src/isaac_sim4OpenHLM/models/sonic_release first, then SONIC_DEPLOY_ROOT
     use_gpu: bool = True
+    load_planner: bool = True
     planner_use_gpu: bool = True
     control_dt: float = 0.02  # 50 Hz
     replan_interval_s: float = 0.60  # replan every 0.6 s during locomotion (matches planner ~1.3s horizon cleanly)
@@ -483,13 +495,25 @@ class SonicWholeBodyController:
 
     def __init__(self, cfg: SonicWBCConfig | None = None):
         self.cfg = cfg or SonicWBCConfig()
-        policy_dir = os.path.join(self.cfg.deploy_root, "policy", self.cfg.policy_variant)
+        if self.cfg.deploy_root == "auto":
+            cand_local = os.path.join(LOCAL_SONIC_RELEASE_ROOT, "policy", self.cfg.policy_variant, "model_encoder.onnx")
+            resolved_root = LOCAL_SONIC_RELEASE_ROOT if os.path.exists(cand_local) else SONIC_DEPLOY_ROOT
+        else:
+            resolved_root = self.cfg.deploy_root
+        self.resolved_deploy_root = resolved_root
+
+        policy_dir = os.path.join(resolved_root, "policy", self.cfg.policy_variant)
         obs_yaml_path = os.path.join(policy_dir, "observation_config.yaml")
         encoder_onnx_path = os.path.join(policy_dir, "model_encoder.onnx")
         decoder_onnx_path = os.path.join(policy_dir, "model_decoder.onnx")
-        planner_onnx_path = os.path.join(self.cfg.deploy_root, "planner", "target_vel", "V2", "planner_sonic.onnx")
+        planner_onnx_path = os.path.join(resolved_root, "planner", "target_vel", "V2", "planner_sonic.onnx")
+        if not os.path.exists(planner_onnx_path):
+            planner_onnx_path = os.path.join(SONIC_DEPLOY_ROOT, "planner", "target_vel", "V2", "planner_sonic.onnx")
 
-        for p in (obs_yaml_path, encoder_onnx_path, decoder_onnx_path, planner_onnx_path):
+        required_paths = [obs_yaml_path, encoder_onnx_path, decoder_onnx_path]
+        if self.cfg.load_planner:
+            required_paths.append(planner_onnx_path)
+        for p in required_paths:
             if not os.path.exists(p):
                 raise FileNotFoundError(f"Required SONIC asset not found: {p}")
 
@@ -498,7 +522,7 @@ class SonicWholeBodyController:
 
         self.encoder_sess = _make_ort_session(encoder_onnx_path, use_gpu=self.cfg.use_gpu)
         self.decoder_sess = _make_ort_session(decoder_onnx_path, use_gpu=self.cfg.use_gpu)
-        self.planner = SonicKinematicPlanner(planner_onnx_path, self.cfg)
+        self.planner = SonicKinematicPlanner(planner_onnx_path, self.cfg) if self.cfg.load_planner else None
 
         self.encoder_input_name = self.encoder_sess.get_inputs()[0].name
         self.decoder_input_name = self.decoder_sess.get_inputs()[0].name
@@ -554,6 +578,7 @@ class SonicWholeBodyController:
         self._last_planned_cmd: dict[str, Any] | None = None
         self._time_since_replan: float = 0.0
         self._vla_facing_yaw: float = 0.0
+        self.stream_mode: bool = False
 
         # Optional 17-DoF upper-body override (IsaacLab order, matching upper_body_joint_isaaclab_order_in_isaaclab_index)
         self.has_upper_body_override: bool = False
@@ -594,8 +619,25 @@ class SonicWholeBodyController:
         for _ in range(16):
             self.history.append(init_entry)
 
-        # Initial planner IDLE rollout
-        self.current_motion, init_planner_ms = self.planner.plan_initial(q_hw)
+        # Initial motion sequence: use planner IDLE rollout if loaded, otherwise static hold sequence
+        if self.planner is not None:
+            self.current_motion, init_planner_ms = self.planner.plan_initial(q_hw)
+            self.stream_mode = False
+        else:
+            t_hold = 60
+            q_il_hold = np.tile(q_hw[MUJOCO_TO_ISAACLAB_29].reshape(1, 29), (t_hold, 1))
+            b_pos = np.zeros((t_hold, 3), dtype=np.float64)
+            b_pos[:, 2] = float(self.cfg.default_height)
+            b_quat = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64), (t_hold, 1))
+            self.current_motion = SonicMotionSequence(
+                timesteps=t_hold,
+                body_pos=b_pos,
+                body_quat=b_quat,
+                joint_pos=q_il_hold,
+                joint_vel=np.zeros_like(q_il_hold),
+            )
+            init_planner_ms = 0.0
+            self.stream_mode = True
         self.current_frame = 0
         self.init_base_quat = q_wxyz.copy()
         self.init_ref_root_quat = self.current_motion.body_quat[0].copy()
@@ -731,6 +773,8 @@ class SonicWholeBodyController:
         return apply_dh
 
     def _maybe_replan(self) -> float:
+        if self.stream_mode or self.planner is None:
+            return 0.0
         assert self.current_motion is not None
         sig = self._cmd_signature()
         cmd_changed = self._cmd_materially_changed(sig, self._last_planned_cmd)
@@ -980,6 +1024,113 @@ class SonicWholeBodyController:
                 "total_ms": total_ms,
             },
         }
+
+    def set_body_chunk_32(
+        self,
+        body_q_hw_seq_29: np.ndarray,
+        root_rpy_yawvel_seq_3: np.ndarray,
+        *,
+        chunk_fps: float = 30.0,
+        blend_frames: int = 5,
+        max_joint_vel_rad_s: float = 15.0,
+    ) -> SonicMotionSequence:
+        """Stream a 30 Hz Body-Action-Expert whole-body trajectory into SONIC (`mode_id=0 "g1"`).
+
+        Strictly handles Body Expert outputs (29-DoF joints + 3-D root [roll, pitch, yaw_vel]);
+        12-D BrainCo Revo2 finger actions from Hand Action Expert are driven independently.
+
+        Args:
+            body_q_hw_seq_29: [H, 29] joint positions in MuJoCo/hardware order
+                              (left_leg[6], right_leg[6], waist[3], left_arm[7], right_arm[7]).
+            root_rpy_yawvel_seq_3: [H, 3] root [roll (rad), pitch (rad), yaw_vel (rad/s)].
+            chunk_fps: VLA prediction frame rate (default 30.0 Hz).
+            blend_frames: 50 Hz cross-fade length at chunk boundary (default 5 ticks = 0.10 s).
+            max_joint_vel_rad_s: Clamp on finite-difference reference joint velocities for safety.
+        """
+        q_hw_30 = np.asarray(body_q_hw_seq_29, dtype=np.float64)
+        root_30 = np.asarray(root_rpy_yawvel_seq_3, dtype=np.float64)
+        if q_hw_30.ndim == 1:
+            q_hw_30 = q_hw_30.reshape(1, 29)
+        if root_30.ndim == 1:
+            root_30 = root_30.reshape(1, 3)
+        if q_hw_30.shape[0] != root_30.shape[0] or q_hw_30.shape[1] != 29 or root_30.shape[1] != 3:
+            raise ValueError(f"Invalid body chunk shapes: q={q_hw_30.shape}, root={root_30.shape}")
+
+        h = q_hw_30.shape[0]
+        dt_src = 1.0 / float(chunk_fps)
+
+        # Anchor chunk start yaw at the currently executed reference cursor yaw (zero unexecuted overshoot)
+        if self.current_motion is not None and self.current_motion.timesteps > 0:
+            f_cur = min(self.current_frame, self.current_motion.timesteps - 1)
+            start_yaw = quat_yaw(self.current_motion.body_quat[f_cur])
+        else:
+            start_yaw = 0.0
+
+        # Integrate yaw_vel at 30 Hz and construct intrinsic XYZ -> wxyz quaternions (matches sonic_g1_env.py)
+        quat_30 = np.empty((h, 4), dtype=np.float64)
+        acc_yaw = float(start_yaw)
+        for i in range(h):
+            if i > 0:
+                acc_yaw += float(root_30[i - 1, 2]) * dt_src
+            quat_30[i] = euler_xyz_to_quat_wxyz(float(root_30[i, 0]), float(root_30[i, 1]), acc_yaw)
+
+        # Resample 30 Hz -> 50 Hz (ensuring >= 50 frames for 10frame_step5 = 45-tick encoder lookahead)
+        control_hz = 1.0 / self.cfg.control_dt
+        n50 = max(2, int(round((h - 1) * (control_hz / float(chunk_fps)))) + 1) if h > 1 else 55
+        n50_pad = max(n50, 55)
+
+        joint_pos_50 = np.empty((n50_pad, 29), dtype=np.float64)
+        body_quat_50 = np.empty((n50_pad, 4), dtype=np.float64)
+        body_pos_50 = np.zeros((n50_pad, 3), dtype=np.float64)
+        body_pos_50[:, 2] = float(self.cfg.default_height)
+
+        scale = float(chunk_fps) / control_hz
+        for f50 in range(n50_pad):
+            if h == 1 or f50 >= n50:
+                q_mj = q_hw_30[-1]
+                bq = quat_30[-1]
+            else:
+                f_src = f50 * scale
+                f0 = min(int(math.floor(f_src)), h - 1)
+                f1 = min(f0 + 1, h - 1)
+                alpha = f_src - math.floor(f_src)
+                q_mj = (1.0 - alpha) * q_hw_30[f0] + alpha * q_hw_30[f1]
+                bq = quat_slerp(quat_30[f0], quat_30[f1], alpha)
+            joint_pos_50[f50] = q_mj[MUJOCO_TO_ISAACLAB_29]
+            body_quat_50[f50] = bq
+
+        # Smooth cross-fade from currently playing trajectory over `blend_frames` 50 Hz ticks
+        if blend_frames > 0 and self.current_motion is not None and self.current_motion.timesteps > 0:
+            old_m = self.current_motion
+            t_old = old_m.timesteps
+            n_blend = min(blend_frames, n50_pad)
+            for f in range(n_blend):
+                w_new = (f + 1) / float(n_blend + 1)
+                f_old = min(self.current_frame + f, t_old - 1)
+                joint_pos_50[f] = (1.0 - w_new) * old_m.joint_pos[f_old] + w_new * joint_pos_50[f]
+                body_quat_50[f] = quat_slerp(old_m.body_quat[f_old], body_quat_50[f], w_new)
+
+        joint_vel_50 = np.zeros_like(joint_pos_50)
+        joint_vel_50[:-1] = np.clip(
+            (joint_pos_50[1:] - joint_pos_50[:-1]) * control_hz,
+            -max_joint_vel_rad_s,
+            max_joint_vel_rad_s,
+        )
+        joint_vel_50[-1] = joint_vel_50[-2]
+
+        seq = SonicMotionSequence(
+            timesteps=n50_pad,
+            body_pos=body_pos_50,
+            body_quat=body_quat_50,
+            joint_pos=joint_pos_50,
+            joint_vel=joint_vel_50,
+        )
+        self.current_motion = seq
+        self.current_frame = 0
+        self.stream_mode = True
+        self.has_upper_body_override = False
+        self.direct_arm_override = False
+        return seq
 
     def step_vla_action_44(
         self,
