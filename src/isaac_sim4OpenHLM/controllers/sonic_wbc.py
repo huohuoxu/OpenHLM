@@ -959,6 +959,30 @@ class SonicWholeBodyController:
         dec_ms = (time.perf_counter() - t0) * 1000.0
         return action[0].astype(np.float64), dec_ms
 
+    def _snapshot_encoder_reference_32(self) -> tuple[np.ndarray, np.ndarray]:
+        """Snapshot exact 29-D body joint ref (MuJoCo order) + 3-D root [roll, pitch, yaw_vel]
+        in planner reference frame at the exact cursor consumed by `_run_encoder()`.
+
+        Directly matches `set_body_chunk_32()` frame convention (without double-applying `apply_dh`),
+        guaranteeing zero-lag round-trip replay through `sonic_release` stream mode.
+        """
+        assert self.current_motion is not None
+        T = self.current_motion.timesteps
+        f0 = min(self.current_frame, T - 1)
+        f1 = min(self.current_frame + 1, T - 1)
+
+        q_il = self.current_motion.joint_pos[f0].copy()
+        if self.has_upper_body_override:
+            q_il[UPPER_BODY_ISAACLAB_IDX_17] = self.upper_body_q_il_17
+        ref_body_hw_29 = q_il[ISAACLAB_TO_MUJOCO_29].astype(np.float32)
+
+        rpy0 = quat_to_euler_rpy(self.current_motion.body_quat[f0])
+        rpy1 = quat_to_euler_rpy(self.current_motion.body_quat[f1])
+        dyaw = math.atan2(math.sin(rpy1[2] - rpy0[2]), math.cos(rpy1[2] - rpy0[2]))
+        ref_yaw_vel = float(dyaw / self.cfg.control_dt)
+        ref_root_3 = np.array([rpy0[0], rpy0[1], ref_yaw_vel], dtype=np.float32)
+        return ref_body_hw_29, ref_root_3
+
     def step(
         self,
         base_quat_wxyz: np.ndarray,
@@ -997,6 +1021,9 @@ class SonicWholeBodyController:
         # 2. Replan & cross-fade if locomotion command changed or replan interval reached
         planner_ms = self._maybe_replan()
 
+        # 2b. Snapshot exact reference target consumed by Encoder at current_frame (for zero-lag demo labels)
+        ref_body_q_hw_29, ref_root_rpy_vel_3 = self._snapshot_encoder_reference_32()
+
         # 3. Run Encoder -> Decoder
         tokens, encoder_ms = self._run_encoder()
         raw_action_il, decoder_ms = self._run_decoder(tokens)
@@ -1014,6 +1041,8 @@ class SonicWholeBodyController:
         total_ms = (time.perf_counter() - t_start) * 1000.0
         return {
             "body_q_target_hw_29": body_q_target_hw,
+            "ref_body_q_hw_29": ref_body_q_hw_29,
+            "ref_root_rpy_vel_3": ref_root_rpy_vel_3,
             "left_hand_target_6": self.left_hand_target_6.copy(),
             "right_hand_target_6": self.right_hand_target_6.copy(),
             "raw_action_isaac_29": raw_action_il,

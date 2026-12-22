@@ -198,8 +198,8 @@ class G1TableShelfEvalEnv:
         robot_start_x = 0.0 if self.cfg.scene_preset == "tabletop_reach" else -0.65
         self.robot_init_pos = np.array([robot_start_x, 0.0, 0.76], dtype=np.float64)
 
-        self.plate_default_pos = np.array([0.62, 0.12, self.TABLE_TOP_Z + 0.002], dtype=np.float64)
-        self.bottle_default_pos = np.array([0.62, -0.14, 0.741], dtype=np.float64)
+        self.plate_default_pos = np.array([0.62, 0.16, 0.741], dtype=np.float64)
+        self.bottle_default_pos = np.array([0.60, -0.18, 0.741], dtype=np.float64)
         self.shelf_mid_center = np.array([0.08, 1.18, self.SHELF_MID_TIER_Z], dtype=np.float64)
 
         robot_cfg = G1_EDU_U8_REVO2_CFG.copy()
@@ -299,6 +299,7 @@ class G1TableShelfEvalEnv:
         root_pos = _to_torch(self.robot.data.root_pos_w)[0].detach().cpu().numpy().astype(np.float64)
         root_quat_xyzw = _to_torch(self.robot.data.root_quat_w)[0].detach().cpu().numpy().astype(np.float64)
         root_quat_wxyz = xyzw_to_wxyz(root_quat_xyzw)
+        root_lin_vel_w = _to_torch(self.robot.data.root_lin_vel_w)[0].detach().cpu().numpy().astype(np.float64)
         root_ang_vel_b = _to_torch(self.robot.data.root_ang_vel_b)[0].detach().cpu().numpy().astype(np.float64)
 
         q_all = _to_torch(self.robot.data.joint_pos)[0].detach().cpu().numpy().astype(np.float64)
@@ -314,16 +315,23 @@ class G1TableShelfEvalEnv:
         tactile_10 = tactile_raw[self.tactile_reorder].astype(np.float32)
 
         bottle_pos = _to_torch(self.bottle.data.root_pos_w)[0].detach().cpu().numpy().astype(np.float64)
+        bottle_quat_xyzw = _to_torch(self.bottle.data.root_quat_w)[0].detach().cpu().numpy().astype(np.float64)
+        bottle_quat_wxyz = xyzw_to_wxyz(bottle_quat_xyzw)
+        bottle_lin_vel_w = _to_torch(self.bottle.data.root_lin_vel_w)[0].detach().cpu().numpy().astype(np.float64)
         plate_pos = _to_torch(self.plate.data.root_pos_w)[0].detach().cpu().numpy().astype(np.float64)
+        plate_quat_xyzw = _to_torch(self.plate.data.root_quat_w)[0].detach().cpu().numpy().astype(np.float64)
+        plate_quat_wxyz = xyzw_to_wxyz(plate_quat_xyzw)
+        plate_lin_vel_w = _to_torch(self.plate.data.root_lin_vel_w)[0].detach().cpu().numpy().astype(np.float64)
 
         qx, qy, qz, qw = root_quat_xyzw
         up_z = float(1.0 - 2.0 * (qx * qx + qy * qy))
         roll, pitch, yaw = ScipyRotation.from_quat(root_quat_xyzw).as_euler("xyz", degrees=False)
 
-        return {
+        out_dict = {
             "root_pos": root_pos,
             "root_quat_xyzw": root_quat_xyzw,
             "root_quat_wxyz": root_quat_wxyz,
+            "root_lin_vel_w": root_lin_vel_w,
             "root_ang_vel_b": root_ang_vel_b,
             "roll": float(roll),
             "pitch": float(pitch),
@@ -337,8 +345,15 @@ class G1TableShelfEvalEnv:
             "q_all": q_all,
             "tactile_10": tactile_10,
             "bottle_pos": bottle_pos,
+            "bottle_quat_xyzw": bottle_quat_xyzw,
+            "bottle_quat_wxyz": bottle_quat_wxyz,
+            "bottle_lin_vel_w": bottle_lin_vel_w,
             "plate_pos": plate_pos,
+            "plate_quat_xyzw": plate_quat_xyzw,
+            "plate_quat_wxyz": plate_quat_wxyz,
+            "plate_lin_vel_w": plate_lin_vel_w,
         }
+        return out_dict
 
     def _read_camera_rgb(self, cam_key: str) -> np.ndarray:
         t = _to_torch(self.scene[cam_key].data.output["rgb"])
@@ -371,15 +386,28 @@ class G1TableShelfEvalEnv:
 
         self.sonic_tick += 1
 
-    def reset(self, settle_ticks: int = 50) -> dict[str, Any]:
-        """Reset robot & objects, then hold SONIC default standing pose for `settle_ticks` (1.0 s @ 50 Hz)."""
+    def reset(
+        self,
+        settle_ticks: int = 50,
+        reset_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Reset robot & objects (with optional per-episode XY+yaw overrides), then settle under 50 Hz SONIC."""
         torch = self._torch
+        ov = reset_overrides or {}
         self.scene.reset()
 
+        def _yaw_to_quat_xyzw(yaw_rad: float) -> list[float]:
+            h = 0.5 * float(yaw_rad)
+            return [0.0, 0.0, math.sin(h), math.cos(h)]
+
         # Reset robot root pose & SONIC default standing joints
+        r_pos = self.robot_init_pos.copy()
+        r_yaw = 0.0
+        if "robot_xy_yaw" in ov:
+            r_pos[0], r_pos[1], r_yaw = [float(v) for v in ov["robot_xy_yaw"]]
         root_state = _to_torch(self.robot.data.default_root_state).clone()
-        root_state[0, 0:3] = torch.tensor(self.robot_init_pos, device=self.sim.device, dtype=torch.float32)
-        root_state[0, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.sim.device, dtype=torch.float32)
+        root_state[0, 0:3] = torch.tensor(r_pos, device=self.sim.device, dtype=torch.float32)
+        root_state[0, 3:7] = torch.tensor(_yaw_to_quat_xyzw(r_yaw), device=self.sim.device, dtype=torch.float32)
         root_state[0, 7:13] = 0.0
         self.robot.write_root_state_to_sim(root_state)
 
@@ -389,20 +417,29 @@ class G1TableShelfEvalEnv:
         self.robot.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(init_q))
         self.robot.set_joint_position_target_index(target=init_q)
 
-        # Reset bottle (with optional mild XY randomization)
+        # Reset bottle (explicit override takes precedence over mild randomize_objects)
         b_pos = self.bottle_default_pos.copy()
-        if self.cfg.randomize_objects:
+        b_yaw = 0.0
+        if "bottle_xy_yaw" in ov:
+            b_pos[0], b_pos[1], b_yaw = [float(v) for v in ov["bottle_xy_yaw"]]
+        elif self.cfg.randomize_objects:
             b_pos[0] += float(self._rng.uniform(-0.04, 0.04))
             b_pos[1] += float(self._rng.uniform(-0.04, 0.04))
         self._bottle_init_pos = b_pos.copy()
         b_state = _to_torch(self.bottle.data.default_root_state).clone()
         b_state[0, 0:3] = torch.tensor(b_pos, device=self.sim.device, dtype=torch.float32)
-        b_state[0, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.sim.device, dtype=torch.float32)
+        b_state[0, 3:7] = torch.tensor(_yaw_to_quat_xyzw(b_yaw), device=self.sim.device, dtype=torch.float32)
         b_state[0, 7:13] = 0.0
         self.bottle.write_root_state_to_sim(b_state)
+
+        # Reset plate (with optional XY+yaw override)
+        p_pos = self.plate_default_pos.copy()
+        p_yaw = 0.0
+        if "plate_xy_yaw" in ov:
+            p_pos[0], p_pos[1], p_yaw = [float(v) for v in ov["plate_xy_yaw"]]
         p_state = _to_torch(self.plate.data.default_root_state).clone()
-        p_state[0, 0:3] = torch.tensor(self.plate_default_pos, device=self.sim.device, dtype=torch.float32)
-        p_state[0, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.sim.device, dtype=torch.float32)
+        p_state[0, 0:3] = torch.tensor(p_pos, device=self.sim.device, dtype=torch.float32)
+        p_state[0, 3:7] = torch.tensor(_yaw_to_quat_xyzw(p_yaw), device=self.sim.device, dtype=torch.float32)
         p_state[0, 7:13] = 0.0
         self.plate.write_root_state_to_sim(p_state)
         self.scene.write_data_to_sim()
@@ -416,15 +453,19 @@ class G1TableShelfEvalEnv:
 
         st0 = self._read_raw_state()
         self.wbc.reset(st0["root_quat_wxyz"], st0["root_ang_vel_b"], st0["body_q_hw"], st0["body_dq_hw"])
+        self._wbc_init_yaw = float(quat_yaw(self.wbc.init_base_quat))
         self.hand_driver.reset(np.zeros(12, dtype=np.float64))
         self.sonic_tick = 0
         self._prev_obs_yaw = st0["yaw"]
         self._last_obs_tick = 0
 
-        # Hold default standing pose cleanly under 50 Hz SONIC control before VLA starts
-        hold_body = np.tile(SONIC_DEFAULT_ANGLES_29.reshape(1, 29), (max(2, settle_ticks), 1))
-        hold_root = np.zeros((max(2, settle_ticks), 3), dtype=np.float64)
-        self.wbc.set_body_chunk_32(hold_body, hold_root, chunk_fps=50.0, blend_frames=0)
+        # Hold default standing pose cleanly under 50 Hz SONIC control before task starts.
+        # Only enter stream_mode via set_body_chunk_32 when planner is disabled (VLA eval mode);
+        # when planner is enabled (expert collection), stay in planner IDLE mode!
+        if self.wbc.planner is None:
+            hold_body = np.tile(SONIC_DEFAULT_ANGLES_29.reshape(1, 29), (max(2, settle_ticks), 1))
+            hold_root = np.zeros((max(2, settle_ticks), 3), dtype=np.float64)
+            self.wbc.set_body_chunk_32(hold_body, hold_root, chunk_fps=50.0, blend_frames=0)
         for i in range(settle_ticks):
             st = self._read_raw_state()
             out = self.wbc.step(st["root_quat_wxyz"], st["root_ang_vel_b"], st["body_q_hw"], st["body_dq_hw"])
@@ -530,7 +571,8 @@ class G1TableShelfEvalEnv:
             lh_rad_6, rh_rad_6, hand_target_norm_12 = self.hand_driver.step_50hz()
             sonic_ms_list.append(float(wbc_out["timing_ms"]["total_ms"]))
 
-            do_render = (k == open_loop_sonic_ticks - 1) or (render_every > 0 and (k % render_every == 0))
+            next_tick = self.sonic_tick + 1
+            do_render = (k == open_loop_sonic_ticks - 1) or (render_every > 0 and (next_tick % render_every == 0))
             self._apply_targets_and_step_physics(
                 wbc_out["body_q_target_hw_29"],
                 lh_rad_6,

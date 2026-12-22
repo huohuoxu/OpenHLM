@@ -98,7 +98,7 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
-    # Optional multi-repo domain sampling weights (e.g., {"xuyan/g1_brainco_wbt46": 0.75, ...}).
+    # Optional multi-repo domain sampling weights (e.g., {"g1_brainco_data/g1_brainco_wbt46": 0.75, ...}).
     repo_weights: dict[str, float] | None = None
 
 
@@ -978,10 +978,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="xuyan/g1_brainco_wbt46",
+            repo_id="g1_brainco_data/g1_brainco_wbt46",
             repo_weights={
-                "xuyan/g1_brainco_wbt46": 0.50,
-                "xuyan/g1_brainco_tabletop46": 0.50,
+                "g1_brainco_data/g1_brainco_wbt46": 0.50,
+                "g1_brainco_data/g1_brainco_tabletop46": 0.50,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1005,7 +1005,7 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=None,
-        pytorch_weight_path="../../checkpoints/12tasks_12full-teleop",
+        pytorch_weight_path="/data/nvme/LLM1/xuyan/G1_OpenHLM/models/pretrained/openhlm_12tasks_12full-teleop",
         num_train_steps=10_000,
         save_interval=2_000,
         eval_interval=200,
@@ -1028,10 +1028,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="xuyan/g1_brainco_wbt46",
+            repo_id="g1_brainco_data/g1_brainco_wbt46",
             repo_weights={
-                "xuyan/g1_brainco_wbt46": 0.75,
-                "xuyan/g1_brainco_tabletop46": 0.25,
+                "g1_brainco_data/g1_brainco_wbt46": 0.75,
+                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1055,11 +1055,58 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=None,
-        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_run/10000",
+        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_brainco_bs64/10000",
         num_train_steps=30_000,
         save_interval=5_000,
         eval_interval=500,
         enable_gradient_checkpointing=False,
+    ),
+    TrainConfig(
+        name="brainco_dual_s3_sim_home",
+        model=pi0_dual_config.Pi0DualConfig(
+            pi05=True,
+            action_dim=46,
+            body_action_dim=34,
+            hand_action_dim=12,
+            discrete_state_dims=34,
+            action_horizon=50,
+            discrete_state_input=True,
+            hand_expert_variant="gemma_300m",
+            hand_init="copy_body",
+            hand_state_token=True,
+            loss_weight_body=1.0,
+            loss_weight_hand=1.0,
+        ),
+        data=LeRobotG1BraincoDataConfig(
+            repo_id="g1_brainco_data/g1_brainco_sim_home46",
+            repo_weights=None,
+            assets=AssetsConfig(
+                assets_dir="./assets/brainco_dual_shared",
+                asset_id="g1_brainco_mix46",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            use_delta_joint_actions=False,
+        ),
+        training_stage="joint",
+        init_source="dual_ckpt",
+        lr_mult_vlm=0.25,
+        lr_mult_body=0.8,
+        lr_mult_hand=1.0,
+        batch_size=64,
+        num_workers=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=150,
+            peak_lr=5e-5,
+            decay_steps=3_000,
+            decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        pytorch_weight_path="./checkpoints/brainco_dual_s2_openhlm/s2_brainco_bs32/40000",
+        num_train_steps=3_000,
+        save_interval=1_500,
+        eval_interval=500,
+        enable_gradient_checkpointing=True,
     ),
     TrainConfig(
         name="brainco_dual_s2_lowvram",
@@ -1078,10 +1125,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="xuyan/g1_brainco_wbt46",
+            repo_id="g1_brainco_data/g1_brainco_wbt46",
             repo_weights={
-                "xuyan/g1_brainco_wbt46": 0.75,
-                "xuyan/g1_brainco_tabletop46": 0.25,
+                "g1_brainco_data/g1_brainco_wbt46": 0.75,
+                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1107,7 +1154,7 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=None,
-        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_run/10000",
+        pytorch_weight_path="./checkpoints/brainco_dual_s1_openhlm/s1_brainco_bs64/10000",
         num_train_steps=30_000,
         save_interval=5_000,
         eval_interval=500,
@@ -1130,10 +1177,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="xuyan/g1_brainco_wbt46",
+            repo_id="g1_brainco_data/g1_brainco_wbt46",
             repo_weights={
-                "xuyan/g1_brainco_wbt46": 0.75,
-                "xuyan/g1_brainco_tabletop46": 0.25,
+                "g1_brainco_data/g1_brainco_wbt46": 0.75,
+                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
