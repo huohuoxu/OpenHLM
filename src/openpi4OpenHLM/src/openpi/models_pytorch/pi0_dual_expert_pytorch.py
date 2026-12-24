@@ -115,6 +115,19 @@ class PI0DualExpertPytorch(nn.Module):
         self.training_compile_enabled = True
         logging.info("Enabled torch.compile for PI0DualExpertPytorch.forward_detailed")
 
+    def compile_for_inference(self, mode: str | None = None) -> None:
+        """Compile static-shape VLM prefix pass and single-step Dual-Expert denoising (dynamic num_steps & RTC)."""
+        if self.inference_compile_enabled:
+            return
+        if os.environ.get("TORCH_COMPILE_DISABLE", "0") == "1":
+            logging.info("TORCH_COMPILE_DISABLE=1; skipping inference torch.compile")
+            return
+        compile_mode = mode or os.environ.get("OPENPI_INFER_COMPILE_MODE", "reduce-overhead")
+        self._compiled_prefix_step = torch.compile(self._compute_prefix_kv_tensors, mode=compile_mode)
+        self._compiled_denoise_step = torch.compile(self._denoise_step_tensors, mode=compile_mode)
+        self.inference_compile_enabled = True
+        logging.info("Enabled torch.compile (mode=%s) for PI0DualExpertPytorch inference (prefix + denoise_step)", compile_mode)
+
     def gradient_checkpointing_enable(self) -> None:
         self.gradient_checkpointing_enabled = True
         self.paligemma_with_expert.gradient_checkpointing = True
@@ -407,42 +420,56 @@ class PI0DualExpertPytorch(nn.Module):
             return out
         return out["loss"]
 
-    @torch.no_grad()
-    def sample_actions(
-        self,
-        device,
-        observation,
-        noise: Tensor | None = None,
-        num_steps: int = 10,
-        use_kv_cache: bool = True,
-        **kwargs,
+    @staticmethod
+    def _build_rtc_prefix_weights(
+        horizon: int,
+        inference_delay: int,
+        execution_horizon: int,
+        valid_len: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+        schedule: str = "exp",
     ) -> Tensor:
-        """Synchronized 10-step Euler denoising returning `[B, action_horizon, 46]`."""
-        bsize = observation.state.shape[0]
-        horizon = self.config.action_horizon
-        total_dim = self.body_dim + self.hand_dim
+        """Build Inference-Time RTC soft-masking weights W in [0, 1] of shape [1, H, 1].
 
-        if noise is None:
-            noise = self.sample_noise((bsize, horizon, total_dim), device)
+        Follows Physical Intelligence's Real-Time Chunking (Black et al., 2025, Eq. 6):
+          - [0, d): 1.0 (frozen committed prefix executing during inference delay)
+          - [d, H - s): smooth decay from 1.0 down to 0.0 (exp / linear / cosine)
+          - [H - s, H): 0.0 (free tail driven purely by fresh observation)
+          - [valid_len, H): 0.0 (never guide past valid remaining frames of previous chunk)
+        """
+        d = max(0, min(int(inference_delay), horizon - 1))
+        s = max(1, min(int(execution_horizon), max(1, horizon - d)))
+        end = max(d, horizon - s)
+        vlen = max(0, min(int(valid_len), horizon))
 
-        images, img_masks, lang_tokens, lang_masks, state, _ = self._preprocess_observation(observation, train=False)
+        idx = torch.arange(horizon, device=device, dtype=torch.float32)
+        w = torch.zeros(horizon, device=device, dtype=torch.float32)
+        if d > 0:
+            w[:d] = 1.0
+        if end > d:
+            # c goes linearly from 1.0 at i=d down to 0.0 at i=end
+            c = ((float(end) - idx[d:end]) / float(end - d)).clamp(0.0, 1.0)
+            sched = (schedule or "exp").lower()
+            if sched == "linear":
+                w[d:end] = c
+            elif sched == "cosine":
+                w[d:end] = 0.5 * (1.0 - torch.cos(math.pi * c))
+            else:
+                # Paper Eq. 6: c * (exp(c) - 1) / (e - 1)
+                w[d:end] = c * torch.expm1(c) / (math.e - 1.0)
+        if vlen < horizon:
+            w[vlen:] = 0.0
+        return w.to(dtype=dtype).view(1, horizon, 1)
 
-        dt = torch.tensor(-1.0 / num_steps, dtype=torch.float32, device=device)
-        x_body = noise[..., : self.body_dim]
-        x_hand = noise[..., self.body_dim : total_dim]
-
-        if not use_kv_cache:
-            t_val = torch.tensor(1.0, dtype=torch.float32, device=device)
-            while t_val >= -dt / 2:
-                v_b, v_h = self.predict_velocities(
-                    images, img_masks, lang_tokens, lang_masks, state, x_body, x_hand, t_val.expand(bsize)
-                )
-                x_body = x_body + dt * v_b
-                x_hand = x_hand + dt * v_h
-                t_val = t_val + dt
-            return torch.cat([x_body, x_hand], dim=-1)
-
-        # Compute static VLM prefix KV cache once
+    def _compute_prefix_kv_tensors(
+        self,
+        images: list[Tensor],
+        img_masks: list[Tensor],
+        lang_tokens: Tensor,
+        lang_masks: Tensor,
+    ) -> tuple[Tensor, tuple[tuple[Tensor, Tensor], ...]]:
+        """Run VLM prefix once and return (prefix_pad_masks, tuple_of_(k,v)_per_layer)."""
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         target_dtype = self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
         if target_dtype == torch.bfloat16:
@@ -457,28 +484,15 @@ class PI0DualExpertPytorch(nn.Module):
             attention_mask=prefix_att_4d,
             position_ids=prefix_pos_ids,
         )
+        num_layers = self.paligemma_with_expert.paligemma.config.text_config.num_hidden_layers
+        kv_tuple = tuple((past_key_values[i][0], past_key_values[i][1]) for i in range(num_layers))
+        return prefix_pad_masks, kv_tuple
 
-        t_val = torch.tensor(1.0, dtype=torch.float32, device=device)
-        while t_val >= -dt / 2:
-            v_b, v_h = self.denoise_step_cached(
-                state=state,
-                prefix_pad_masks=prefix_pad_masks,
-                past_key_values=past_key_values,
-                x_body=x_body,
-                x_hand=x_hand,
-                timestep=t_val.expand(bsize),
-            )
-            x_body = x_body + dt * v_b
-            x_hand = x_hand + dt * v_h
-            t_val = t_val + dt
-
-        return torch.cat([x_body, x_hand], dim=-1)
-
-    def denoise_step_cached(
+    def _denoise_step_tensors(
         self,
         state: Tensor,
         prefix_pad_masks: Tensor,
-        past_key_values,
+        prefix_kv_tuple: tuple[tuple[Tensor, Tensor], ...],
         x_body: Tensor,
         x_hand: Tensor,
         timestep: Tensor,
@@ -506,7 +520,7 @@ class PI0DualExpertPytorch(nn.Module):
         suffix_pos_ids = prefix_offsets + torch.cumsum(suffix_pad, dim=1) - 1
 
         body_out, hand_out = self.paligemma_with_expert.forward_suffix_cached(
-            prefix_past_key_values=past_key_values,
+            prefix_past_key_values=prefix_kv_tuple,
             suffix_embeds=[body_embs, hand_embs],
             suffix_attention_mask=full_att_4d,
             suffix_position_ids=suffix_pos_ids,
@@ -521,6 +535,168 @@ class PI0DualExpertPytorch(nn.Module):
             t_exp = timestep[:, None, None].clamp_min(0.05)
             return (x_body - net_body) / t_exp, (x_hand - net_hand) / t_exp
         return net_body, net_hand
+
+    def denoise_step_cached(
+        self,
+        state: Tensor,
+        prefix_pad_masks: Tensor,
+        past_key_values,
+        x_body: Tensor,
+        x_hand: Tensor,
+        timestep: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        return self._denoise_step_tensors(state, prefix_pad_masks, past_key_values, x_body, x_hand, timestep)
+
+    def sample_actions(
+        self,
+        device,
+        observation,
+        noise: Tensor | None = None,
+        num_steps: int = 10,
+        use_kv_cache: bool = True,
+        action_prefix: Tensor | None = None,
+        inference_delay: int | None = None,
+        execution_horizon: int | None = None,
+        max_guidance_weight: float = 5.0,
+        rtc_schedule: str = "exp",
+        **kwargs,
+    ) -> Tensor:
+        """Synchronized N-step Euler denoising returning `[B, action_horizon, 46]`.
+
+        Supports:
+          - Dynamic `num_steps` with zero torch.compile recompilation (per-step compilation).
+          - Training-free Inference-Time RTC (Pseudoinverse Guidance in OpenPI t:1->0 flow convention)
+            when `action_prefix` (already in normalized model space) is provided.
+        """
+        num_steps = max(1, int(num_steps))
+        dev = torch.device(device)
+        if (
+            not self.training
+            and not self.inference_compile_enabled
+            and dev.type == "cuda"
+            and os.environ.get("TORCH_COMPILE_DISABLE", "0") != "1"
+        ):
+            self.compile_for_inference()
+
+        bsize = observation.state.shape[0]
+        horizon = self.config.action_horizon
+        total_dim = self.body_dim + self.hand_dim
+
+        with torch.no_grad():
+            if noise is None:
+                noise = self.sample_noise((bsize, horizon, total_dim), dev)
+            else:
+                noise = noise.to(device=dev, dtype=torch.float32)
+
+            images, img_masks, lang_tokens, lang_masks, state, _ = self._preprocess_observation(
+                observation, train=False
+            )
+
+            dt_scalar = -1.0 / float(num_steps)
+            x_body = noise[..., : self.body_dim].contiguous()
+            x_hand = noise[..., self.body_dim : total_dim].contiguous()
+
+            if not use_kv_cache:
+                for step_idx in range(num_steps):
+                    t_scalar = 1.0 - float(step_idx) / float(num_steps)
+                    t_tensor = torch.full((bsize,), t_scalar, dtype=torch.float32, device=dev)
+                    v_b, v_h = self.predict_velocities(
+                        images, img_masks, lang_tokens, lang_masks, state, x_body, x_hand, t_tensor
+                    )
+                    x_body = x_body + dt_scalar * v_b
+                    x_hand = x_hand + dt_scalar * v_h
+                return torch.cat([x_body, x_hand], dim=-1)
+
+            prefix_fn = self._compiled_prefix_step if self._compiled_prefix_step is not None else self._compute_prefix_kv_tensors
+            denoise_fn = self._compiled_denoise_step if self._compiled_denoise_step is not None else self._denoise_step_tensors
+
+            # Static VLM prefix KV cache computed once under no_grad (never backpropagated in RTC!)
+            if self._compiled_prefix_step is not None:
+                torch.compiler.cudagraph_mark_step_begin()
+            prefix_pad_masks, prefix_kv_tuple = prefix_fn(images, img_masks, lang_tokens, lang_masks)
+            prefix_pad_masks = prefix_pad_masks.detach().clone()
+            prefix_kv_tuple = tuple((k.detach().clone(), v.detach().clone()) for (k, v) in prefix_kv_tuple)
+
+            # Determine whether Inference-Time RTC guidance is active
+            use_rtc = (
+                action_prefix is not None
+                and isinstance(action_prefix, Tensor)
+                and action_prefix.numel() > 0
+                and float(max_guidance_weight) > 0.0
+            )
+            prefix_body = None
+            prefix_hand = None
+            rtc_weights = None
+            if use_rtc:
+                ap = action_prefix.to(device=dev, dtype=torch.float32)
+                if ap.ndim == 2:
+                    ap = ap.unsqueeze(0)
+                if ap.shape[0] == 1 and bsize > 1:
+                    ap = ap.expand(bsize, -1, -1)
+                valid_len = min(int(ap.shape[1]), horizon)
+                padded = torch.zeros((bsize, horizon, total_dim), device=dev, dtype=torch.float32)
+                d_copy = min(int(ap.shape[-1]), total_dim)
+                padded[:, :valid_len, :d_copy] = ap[:, :valid_len, :d_copy]
+                prefix_body = padded[..., : self.body_dim].contiguous()
+                prefix_hand = padded[..., self.body_dim : total_dim].contiguous()
+
+                d_eff = int(inference_delay) if inference_delay is not None else min(4, valid_len)
+                s_eff = int(execution_horizon) if execution_horizon is not None else max(1, min(15, horizon - d_eff))
+                rtc_weights = self._build_rtc_prefix_weights(
+                    horizon=horizon,
+                    inference_delay=d_eff,
+                    execution_horizon=s_eff,
+                    valid_len=valid_len,
+                    device=dev,
+                    dtype=torch.float32,
+                    schedule=rtc_schedule,
+                )
+                if float(rtc_weights.max().item()) <= 0.0:
+                    use_rtc = False
+
+            if not use_rtc:
+                for step_idx in range(num_steps):
+                    t_scalar = 1.0 - float(step_idx) / float(num_steps)
+                    t_tensor = torch.full((bsize,), t_scalar, dtype=torch.float32, device=dev)
+                    if self._compiled_denoise_step is not None:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    v_b, v_h = denoise_fn(state, prefix_pad_masks, prefix_kv_tuple, x_body, x_hand, t_tensor)
+                    x_body = x_body + dt_scalar * v_b
+                    x_hand = x_hand + dt_scalar * v_h
+                return torch.cat([x_body, x_hand], dim=-1)
+
+        # Inference-Time RTC guided Euler denoising (OpenPI t:1->0 convention, dt < 0)
+        beta_max = float(max_guidance_weight)
+        stability_cap = 0.85 / abs(dt_scalar)
+        for step_idx in range(num_steps):
+            t_scalar = 1.0 - float(step_idx) / float(num_steps)  # 1.0 -> 1/N
+            tau = 1.0 - t_scalar                                 # 0.0 -> (N-1)/N
+            inv_r2 = (tau * tau + t_scalar * t_scalar) / max(t_scalar * t_scalar, 1e-6)
+            c_raw = beta_max if tau <= 1e-6 else ((t_scalar / tau) * inv_r2)
+            gamma = min(beta_max, c_raw, stability_cap)
+
+            t_tensor = torch.full((bsize,), t_scalar, dtype=torch.float32, device=dev)
+            with torch.enable_grad():
+                xb_in = x_body.detach().requires_grad_(True)
+                xh_in = x_hand.detach().requires_grad_(True)
+                if self._compiled_denoise_step is not None:
+                    torch.compiler.cudagraph_mark_step_begin()
+                v_b, v_h = denoise_fn(state, prefix_pad_masks, prefix_kv_tuple, xb_in, xh_in, t_tensor)
+                # Clean target prediction under x_t = t*noise + (1-t)*x_0, v_t = noise - x_0
+                x0_b = xb_in - t_scalar * v_b
+                x0_h = xh_in - t_scalar * v_h
+                err_b = (prefix_body - x0_b).detach() * rtc_weights
+                err_h = (prefix_hand - x0_h).detach() * rtc_weights
+                vjp_loss = (x0_b * err_b).sum() + (x0_h * err_h).sum()
+                g_b, g_h = torch.autograd.grad(vjp_loss, (xb_in, xh_in), retain_graph=False, create_graph=False)
+
+            with torch.no_grad():
+                v_b_guided = v_b.detach() - gamma * g_b
+                v_h_guided = v_h.detach() - gamma * g_h
+                x_body = (x_body + dt_scalar * v_b_guided).detach()
+                x_hand = (x_hand + dt_scalar * v_h_guided).detach()
+
+        return torch.cat([x_body, x_hand], dim=-1)
 
     def init_from_checkpoint(
         self,

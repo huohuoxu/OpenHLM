@@ -112,6 +112,46 @@ def create_policy(args: Args) -> _policy.Policy:
             return create_default_policy(args.env, default_prompt=args.default_prompt, num_steps=args.num_steps)
 
 
+
+def _warmup_dual_expert_policy(policy: _policy.Policy, num_steps: int = 10) -> None:
+    """Pre-warm torch.compile kernels for BOTH standard no-RTC and Inference-Time RTC before listening."""
+    import time as _time
+    import numpy as _np
+    from openpi.models_pytorch import pi0_dual_expert_pytorch as _dual
+
+    model = getattr(policy, "_model", None)
+    if not isinstance(model, _dual.PI0DualExpertPytorch):
+        return
+    try:
+        dummy_obs = {
+            "observation/head_image_left": _np.zeros((224, 224, 3), dtype=_np.uint8),
+            "observation/left_wrist_image": _np.zeros((224, 224, 3), dtype=_np.uint8),
+            "observation/right_wrist_image": _np.zeros((224, 224, 3), dtype=_np.uint8),
+            "observation/state": _np.zeros((model.body_dim + model.hand_dim,), dtype=_np.float32),
+            "prompt": "Pick up the bottle on the table and place it on the plate.",
+        }
+        t0 = _time.monotonic()
+        logging.info("Warming up torch.compile (1/2: standard no-RTC path, num_steps=%d)...", num_steps)
+        policy.infer(dummy_obs, num_steps=num_steps)
+        policy.infer(dummy_obs, num_steps=num_steps)
+        t1 = _time.monotonic()
+        logging.info("Warmup 1/2 done in %.1fs. Warming up (2/2: Inference-Time RTC autograd path)...", t1 - t0)
+        dummy_prefix = _np.zeros((20, model.body_dim + model.hand_dim), dtype=_np.float32)
+        for _ in range(2):
+            policy.infer(
+                dummy_obs,
+                num_steps=num_steps,
+                action_prefix=dummy_prefix,
+                inference_delay=5,
+                execution_horizon=15,
+                max_guidance_weight=5.0,
+            )
+        t2 = _time.monotonic()
+        logging.info("Warmup 2/2 (RTC) done in %.1fs (total warmup %.1fs). Server ready!", t2 - t1, t2 - t0)
+    except Exception as exc:
+        logging.warning("Policy warmup skipped/failed (server will still start): %s", exc)
+
+
 def main(args: Args) -> None:
     if args.debug:
         import debugpy
@@ -123,6 +163,7 @@ def main(args: Args) -> None:
 
     logging.info(f"Using num_steps: {args.num_steps} for action generation")
     policy = create_policy(args)
+    _warmup_dual_expert_policy(policy, num_steps=args.num_steps)
     policy_metadata = policy.metadata
 
     # Record the policy's behavior.

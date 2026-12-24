@@ -49,6 +49,7 @@ class Policy(BasePolicy):
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
+        self._action_normalizer = self._find_action_normalizer(transforms)
         self._output_transform = _transforms.compose(output_transforms)
         self._sample_kwargs = sample_kwargs or {}
         self._metadata = metadata or {}
@@ -58,11 +59,35 @@ class Policy(BasePolicy):
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
             self._model.eval()
+            self._model.requires_grad_(False)
             self._sample_actions = model.sample_actions
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
+
+    @staticmethod
+    def _find_action_normalizer(transforms_seq: Sequence[_transforms.DataTransformFn]):
+        def _walk(items):
+            for t in items:
+                if isinstance(t, _transforms.Normalize) and t.norm_stats is not None and "actions" in t.norm_stats:
+                    return t
+                if hasattr(t, "transforms"):
+                    found = _walk(t.transforms)
+                    if found is not None:
+                        return found
+            return None
+        return _walk(transforms_seq)
+
+    def _normalize_action_prefix(self, action_prefix: np.ndarray) -> np.ndarray:
+        ap = np.asarray(action_prefix, dtype=np.float32)
+        norm = self._action_normalizer
+        if norm is None or norm.norm_stats is None or "actions" not in norm.norm_stats:
+            return ap
+        stats = norm.norm_stats["actions"]
+        if norm.use_quantiles:
+            return np.asarray(norm._normalize_quantile(ap, stats), dtype=np.float32)  # noqa: SLF001
+        return np.asarray(norm._normalize(ap, stats), dtype=np.float32)  # noqa: SLF001
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None, **kwargs) -> dict:  # type: ignore[misc]
@@ -87,33 +112,45 @@ class Policy(BasePolicy):
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
 
-        # Handle RTC kwargs
-        # Both inference-time and training-time RTC use: inference_delay, action_prefix
-        # Inference-time RTC additionally uses: execution_horizon
+        # Handle RTC kwargs (normalize physical action_prefix into model space!)
         rtc_kwargs = {}
         if "inference_delay" in kwargs:
             rtc_kwargs["inference_delay"] = kwargs.pop("inference_delay")
         if "execution_horizon" in kwargs:
             rtc_kwargs["execution_horizon"] = kwargs.pop("execution_horizon")
+        if "max_guidance_weight" in kwargs:
+            rtc_kwargs["max_guidance_weight"] = float(kwargs.pop("max_guidance_weight"))
+        if "rtc_schedule" in kwargs:
+            rtc_kwargs["rtc_schedule"] = str(kwargs.pop("rtc_schedule"))
         if "action_prefix" in kwargs:
             action_prefix = kwargs.pop("action_prefix")
             if action_prefix is not None:
+                ap_norm = self._normalize_action_prefix(np.asarray(action_prefix, dtype=np.float32))
+                if ap_norm.ndim == 2:
+                    ap_norm = ap_norm[None, ...]
                 if self._is_pytorch_model:
-                    action_prefix = torch.from_numpy(np.array(action_prefix)).float().to(self._pytorch_device)
+                    action_prefix = torch.from_numpy(ap_norm).float().to(self._pytorch_device)
                 else:
-                    action_prefix = jnp.asarray(action_prefix)
+                    action_prefix = jnp.asarray(ap_norm)
             rtc_kwargs["action_prefix"] = action_prefix
 
-        # Add any additional kwargs (e.g., RTC kwargs)
+        if "num_steps" in kwargs and kwargs["num_steps"] is not None:
+            kwargs["num_steps"] = max(1, min(30, int(kwargs["num_steps"])))
+
+        # Add any additional kwargs (e.g., dynamic num_steps, RTC kwargs)
         sample_kwargs.update(kwargs)
         sample_kwargs.update(rtc_kwargs)
 
         observation = _model.Observation.from_dict(inputs)
+        if self._is_pytorch_model and torch.cuda.is_available():
+            torch.cuda.synchronize()
         start_time = time.monotonic()
         outputs = {
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
+        if self._is_pytorch_model and torch.cuda.is_available():
+            torch.cuda.synchronize()
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)

@@ -1,21 +1,57 @@
 import asyncio
 import http
+import io
 import logging
 import time
 import traceback
 
+import numpy as np
 from openpi_client import base_policy as _base_policy
 from openpi_client import msgpack_numpy
 import websockets.asyncio.server as _server
 import websockets.frames
 
+try:
+    import cv2 as _cv2
+except ImportError:  # pragma: no cover
+    _cv2 = None
+
+from PIL import Image as _PILImage
+
 logger = logging.getLogger(__name__)
 
 
-class WebsocketPolicyServer:
-    """Serves a policy using the websocket protocol. See websocket_client_policy.py for a client implementation.
+def _decode_jpeg_obs_images(obs: dict) -> float:
+    """Decode any JPEG-encoded byte images in `obs` in-place to RGB uint8 HxWx3 arrays.
 
-    Currently only implements the `load` and `infer` methods.
+    Backwards-compatible: raw numpy arrays pass through untouched with 0 overhead.
+    """
+    t0 = time.monotonic()
+    decoded_any = False
+    for k, v in list(obs.items()):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            raw = bytes(v)
+            if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
+                if _cv2 is not None:
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    bgr = _cv2.imdecode(arr, _cv2.IMREAD_COLOR)
+                    if bgr is None:
+                        raise ValueError(f"Failed to decode JPEG image for key {k}")
+                    obs[k] = _cv2.cvtColor(bgr, _cv2.COLOR_BGR2RGB)
+                else:
+                    obs[k] = np.asarray(_PILImage.open(io.BytesIO(raw)).convert("RGB"), dtype=np.uint8)
+                decoded_any = True
+    return (time.monotonic() - t0) * 1000.0 if decoded_any else 0.0
+
+
+class WebsocketPolicyServer:
+    """Serves a policy using the websocket protocol.
+
+    Supports:
+      - Optional high-quality JPEG byte payloads for image keys (auto-decoded to RGB uint8).
+      - Per-request dynamic `num_steps` (`num_steps` / `inference/num_steps`).
+      - Inference-Time RTC kwargs (`rtc/inference_delay`, `rtc/execution_horizon`, `rtc/action_prefix`,
+        `rtc/max_guidance_weight`, `rtc/schedule`).
     """
 
     def __init__(
@@ -57,27 +93,44 @@ class WebsocketPolicyServer:
                 start_time = time.monotonic()
                 obs = msgpack_numpy.unpackb(await websocket.recv())
 
-                # Extract RTC parameters from obs if present
-                # Both inference-time and training-time RTC use: inference_delay, action_prefix
-                # Inference-time RTC additionally uses: execution_horizon
-                rtc_kwargs = {}
-                if "rtc/inference_delay" in obs:
-                    rtc_kwargs["inference_delay"] = obs.pop("rtc/inference_delay")
-                if "rtc/execution_horizon" in obs:
-                    rtc_kwargs["execution_horizon"] = obs.pop("rtc/execution_horizon")
-                if "rtc/action_prefix" in obs:
-                    rtc_kwargs["action_prefix"] = obs.pop("rtc/action_prefix")
+                decode_ms = _decode_jpeg_obs_images(obs)
 
-                infer_time = time.monotonic()
-                action = self._policy.infer(obs, **rtc_kwargs)
-                infer_time = time.monotonic() - infer_time
+                # Extract RTC & dynamic inference parameters from obs if present
+                extra_kwargs = {}
+                if "rtc/inference_delay" in obs:
+                    extra_kwargs["inference_delay"] = obs.pop("rtc/inference_delay")
+                if "rtc/execution_horizon" in obs:
+                    extra_kwargs["execution_horizon"] = obs.pop("rtc/execution_horizon")
+                if "rtc/action_prefix" in obs:
+                    extra_kwargs["action_prefix"] = obs.pop("rtc/action_prefix")
+                if "rtc/max_guidance_weight" in obs:
+                    extra_kwargs["max_guidance_weight"] = obs.pop("rtc/max_guidance_weight")
+                if "rtc/schedule" in obs:
+                    extra_kwargs["rtc_schedule"] = obs.pop("rtc/schedule")
+                if "inference/num_steps" in obs:
+                    extra_kwargs["num_steps"] = max(1, min(30, int(obs.pop("inference/num_steps"))))
+                elif "num_steps" in obs:
+                    extra_kwargs["num_steps"] = max(1, min(30, int(obs.pop("num_steps"))))
+
+                infer_t0 = time.monotonic()
+                action = self._policy.infer(obs, **extra_kwargs)
+                infer_ms = (time.monotonic() - infer_t0) * 1000.0
+                gpu_ms = float(action.get("policy_timing", {}).get("infer_ms", infer_ms))
+                rtc_active = (
+                    "action_prefix" in extra_kwargs and extra_kwargs["action_prefix"] is not None
+                )
 
                 action["server_timing"] = {
-                    "infer_ms": infer_time * 1000,
+                    "infer_ms": infer_ms + decode_ms,
+                    "policy_ms": infer_ms,
+                    "gpu_ms": gpu_ms,
+                    "decode_ms": decode_ms,
+                    "rtc_active": bool(rtc_active),
                 }
+                if "num_steps" in extra_kwargs:
+                    action["server_timing"]["num_steps"] = int(extra_kwargs["num_steps"])
                 if prev_total_time is not None:
-                    # We can only record the last total time since we also want to include the send time.
-                    action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    action["server_timing"]["prev_total_ms"] = prev_total_time * 1000.0
 
                 await websocket.send(packer.pack(action))
                 prev_total_time = time.monotonic() - start_time
@@ -98,4 +151,3 @@ def _health_check(connection: _server.ServerConnection, request: _server.Request
     if request.path == "/healthz":
         return connection.respond(http.HTTPStatus.OK, "OK\n")
     # Continue with the normal request handling.
-    return None
