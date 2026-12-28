@@ -59,6 +59,9 @@ class Args:
     # Number of sampling steps for action generation.
     num_steps: int = 10
 
+    # Optional Stage-1 Tactile RL Token Encoder checkpoint (.pt) to emit `rl_token` (64-D) alongside `actions`.
+    rlt_checkpoint: str | None = None
+
     # debug mode
     debug: bool = False
 
@@ -123,6 +126,10 @@ def main(args: Args) -> None:
 
     logging.info(f"Using num_steps: {args.num_steps} for action generation")
     policy = create_policy(args)
+    if args.rlt_checkpoint:
+        from openpi.models_pytorch.tactile_rl_token import PolicyWithRLToken
+        logging.info("Wrapping base VLA policy with Tactile RL Token Encoder: %s", args.rlt_checkpoint)
+        policy = PolicyWithRLToken(policy, args.rlt_checkpoint)
     policy_metadata = policy.metadata
 
     # Record the policy's behavior.

@@ -1155,11 +1155,44 @@ class SonicWholeBodyController:
             joint_vel=joint_vel_50,
         )
         self.current_motion = seq
+        # Save unmodified base 6-D wrist targets in canonical [L_r,L_p,L_y,R_r,R_p,R_y] order
+        self._wrist_il_idx_6 = np.array([23, 25, 27, 24, 26, 28], dtype=np.int64)
+        self._base_wrist_il_50 = joint_pos_50[:, self._wrist_il_idx_6].copy()
+        self._chunk_max_joint_vel_rad_s = float(max_joint_vel_rad_s)
         self.current_frame = 0
         self.stream_mode = True
         self.has_upper_body_override = False
         self.direct_arm_override = False
         return seq
+
+    def get_current_ref_wrist_hw6(self) -> np.ndarray:
+        """Return unmodified base VLA reference 6-D dual-wrist angles `[L_r, L_p, L_y, R_r, R_p, R_y]`."""
+        if getattr(self, "_base_wrist_il_50", None) is not None:
+            f0 = min(self.current_frame, self._base_wrist_il_50.shape[0] - 1)
+            return self._base_wrist_il_50[f0].astype(np.float32).copy()
+        assert self.current_motion is not None
+        f0 = min(self.current_frame, self.current_motion.timesteps - 1)
+        idx = np.array([23, 25, 27, 24, 26, 28], dtype=np.int64)
+        return self.current_motion.joint_pos[f0, idx].astype(np.float32).copy()
+
+    def apply_wrist_residual_hw6(self, delta_wrist_hw_6: np.ndarray) -> None:
+        """Apply 6-D dual-wrist offset `[L_r, L_p, L_y, R_r, R_p, R_y]` onto the active SONIC motion
+        lookahead horizon (`f_cur:`) and refresh finite-difference joint velocities cleanly."""
+        if self.current_motion is None or getattr(self, "_base_wrist_il_50", None) is None:
+            return
+        delta = np.asarray(delta_wrist_hw_6, dtype=np.float64).reshape(6)
+        t_len = self.current_motion.timesteps
+        f0 = min(self.current_frame, t_len - 1)
+        idx = self._wrist_il_idx_6
+        self.current_motion.joint_pos[f0:, idx] = self._base_wrist_il_50[f0:] + delta[None, :]
+        control_hz = 1.0 / self.cfg.control_dt
+        vmax = float(getattr(self, "_chunk_max_joint_vel_rad_s", 4.5))
+        if t_len >= 2:
+            jp_w = self.current_motion.joint_pos[:, idx]
+            jv_w = np.zeros_like(jp_w)
+            jv_w[:-1] = np.clip((jp_w[1:] - jp_w[:-1]) * control_hz, -vmax, vmax)
+            jv_w[-1] = jv_w[-2]
+            self.current_motion.joint_vel[:, idx] = jv_w
 
     def step_vla_action_44(
         self,

@@ -294,6 +294,20 @@ class G1TableShelfEvalEnv:
         self._last_obs_tick: int = 0
         self.sonic_tick: int = 0
         self._bottle_init_pos = self.bottle_default_pos.copy()
+        # Cache default bottle mass/inertia/material for reproducible Contact-Challenge resets
+        try:
+            self._bottle_default_mass = _to_torch(self.bottle.data.body_mass).clone()
+            self._bottle_default_inertia = _to_torch(self.bottle.data.body_inertia).clone()
+        except Exception:
+            self._bottle_default_mass = None
+            self._bottle_default_inertia = None
+        try:
+            import warp as wp
+            self._bottle_default_material = wp.to_torch(self.bottle.root_view.get_material_properties()).clone()
+        except Exception:
+            self._bottle_default_material = None
+        self._active_bottle_friction: float = 0.70
+        self._active_bottle_mass_kg: float = float(self._bottle_default_mass[0, 0].item()) if self._bottle_default_mass is not None else 0.20
 
     def _read_raw_state(self) -> dict[str, Any]:
         root_pos = _to_torch(self.robot.data.root_pos_w)[0].detach().cpu().numpy().astype(np.float64)
@@ -601,6 +615,205 @@ class G1TableShelfEvalEnv:
             "fallen": fell,
         }
         return obs
+
+    def set_bottle_physics_challenge(
+        self,
+        *,
+        friction: float | None = None,
+        mass_kg: float | None = None,
+    ) -> dict[str, float]:
+        """Override bottle friction & mass for Contact-Challenge training/eval, or restore defaults when None."""
+        torch = self._torch
+        env_ids = torch.tensor([0], dtype=torch.int32, device=self.sim.device)
+        body_ids = torch.tensor([0], dtype=torch.int32, device=self.sim.device)
+
+        if self._bottle_default_material is not None:
+            try:
+                import warp as wp
+                mat = self._bottle_default_material.clone()
+                if friction is not None:
+                    mu_s = float(friction)
+                    mu_d = float(friction) * 0.85
+                    mat[..., 0] = mu_s
+                    mat[..., 1] = mu_d
+                    self._active_bottle_friction = mu_s
+                else:
+                    self._active_bottle_friction = float(mat[0, 0, 0].item()) if mat.ndim == 3 else 0.70
+                self.bottle.root_view.set_material_properties(
+                    wp.from_torch(mat.contiguous(), dtype=wp.float32),
+                    wp.from_torch(env_ids, dtype=wp.int32),
+                )
+            except Exception:
+                pass
+
+        if self._bottle_default_mass is not None:
+            try:
+                masses = self._bottle_default_mass.clone()
+                if mass_kg is not None:
+                    masses[0, 0] = max(0.05, float(mass_kg))
+                self._active_bottle_mass_kg = float(masses[0, 0].item())
+                self.bottle.set_masses_index(masses=masses[:, :1], body_ids=body_ids, env_ids=env_ids)
+                if self._bottle_default_inertia is not None and hasattr(self.bottle, "set_inertias_index"):
+                    ratio = masses[0, 0] / self._bottle_default_mass[0, 0].clamp_min(1e-4)
+                    inertias = self._bottle_default_inertia.clone() * ratio
+                    self.bottle.set_inertias_index(inertias=inertias[:, :1], body_ids=body_ids, env_ids=env_ids)
+            except Exception:
+                pass
+
+        return {"friction": round(self._active_bottle_friction, 4), "mass_kg": round(self._active_bottle_mass_kg, 4)}
+
+    def step_vla_chunk_with_tactile_policy(
+        self,
+        action_chunk_46: np.ndarray,
+        *,
+        tac_window: Any,
+        policy_fn: Callable[[np.ndarray, np.ndarray, dict[str, Any]], tuple[np.ndarray, dict[str, Any]]],
+        open_loop_sonic_ticks: int = 25,
+        policy_stride_ticks: int = 5,
+        chunk_fps: float = 30.0,
+        blend_frames: int = 5,
+        crush_force_limit_n: float = 0.0,
+        render_every: int = 2,
+        include_third_person: bool = True,
+        on_tick: Callable[[int, dict[str, Any], dict[str, Any]], None] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute one VLA chunk with closed-loop 18-D (12D hand + 6D wrist) tactile residual control.
+
+        At every 50 Hz physics tick:
+          1. Updates `tac_window` (`16 x 28D`: `[F_tilde(10), q_hand(12), q_wrist(6)]`).
+          2. Every `policy_stride_ticks` ticks, invokes `policy_fn(tac_win, a_ref_18, st)` to obtain
+             refined 18-D target action `[a_hand_12, a_wrist_6]` (zero artificial hard clipping lock).
+          3. Injects 6-D wrist offset into SONIC lookahead via `wbc.apply_wrist_residual_hw6(...)`
+             and sends 12-D hand targets through Revo2's native physical limits.
+        """
+        from isaac_sim4OpenHLM.config.g1_edu_u8_revo2_cfg import REVO2_UPPER_LIMITS_RAD
+        from isaac_sim4OpenHLM.controllers.tactile_residual_ppo import WRIST_HW_IDX_6
+        from isaac_sim4OpenHLM.experts.bottle_to_plate_expert import (
+            BOTTLE_CENTER_LOCAL_Z,
+            PLATE_ACCEPT_RADIUS_M,
+            compute_bottle_point_world,
+        )
+
+        body_q_hw_30, root_30, hand_norm_30 = split_dual46_action_chunk(action_chunk_46)
+        self.wbc.set_body_chunk_32(body_q_hw_30, root_30, chunk_fps=chunk_fps, blend_frames=blend_frames)
+        self.hand_driver.set_hand_chunk_12(hand_norm_30, chunk_fps=chunk_fps, blend_frames=blend_frames)
+
+        stride = max(1, int(policy_stride_ticks))
+        sonic_ms_list: list[float] = []
+        step_records: list[dict[str, Any]] = []
+        cur_step_rec: dict[str, Any] | None = None
+        cur_a_exec_18: np.ndarray | None = None
+        fell = False
+        crush_any = False
+        max_lift = -1.0
+        max_tac_n = 0.0
+
+        for k in range(open_loop_sonic_ticks):
+            st = self._read_raw_state()
+            q_wrist_6 = st["body_q_hw"][list(WRIST_HW_IDX_6)].astype(np.float32)
+            tac_win_np = tac_window.push(st["tactile_10"], st["hand_norm_12"], q_wrist_6)
+
+            a_ref_hand_12 = self.hand_driver.current_target_norm_12.astype(np.float32)
+            a_ref_wrist_6 = self.wbc.get_current_ref_wrist_hw6().astype(np.float32)
+            a_ref_18 = np.concatenate([a_ref_hand_12, a_ref_wrist_6], axis=0)
+
+            if (k % stride == 0) or (cur_a_exec_18 is None):
+                a_exec_18, p_meta = policy_fn(tac_win_np, a_ref_18, st)
+                cur_a_exec_18 = np.asarray(a_exec_18, dtype=np.float32).reshape(18)
+                cur_step_rec = {
+                    "meta": p_meta,
+                    "a_ref_18": a_ref_18.copy(),
+                    "a_exec_18": cur_a_exec_18.copy(),
+                    "lift_m": -1.0,
+                    "max_tac_n": 0.0,
+                    "active_fingers": 0,
+                    "in_plate_now": False,
+                    "fallen": False,
+                    "crush_violated": False,
+                }
+                step_records.append(cur_step_rec)
+
+            # Inject 6-D wrist offset relative to base VLA chunk reference
+            delta_wrist_6 = cur_a_exec_18[12:18] - a_ref_wrist_6
+            self.wbc.apply_wrist_residual_hw6(delta_wrist_6)
+
+            wbc_out = self.wbc.step(
+                st["root_quat_wxyz"],
+                st["root_ang_vel_b"],
+                st["body_q_hw"],
+                st["body_dq_hw"],
+            )
+            # Advance hand driver cursor, then apply refined 12-D hand targets via Revo2 native limits
+            _lh_ref, _rh_ref, _ = self.hand_driver.step_50hz()
+            hand_cmd_norm_12 = np.clip(cur_a_exec_18[:12], 0.0, 1.0)
+            lh_rad_6 = hand_cmd_norm_12[:6] * REVO2_UPPER_LIMITS_RAD
+            rh_rad_6 = hand_cmd_norm_12[6:12] * REVO2_UPPER_LIMITS_RAD
+            sonic_ms_list.append(float(wbc_out["timing_ms"]["total_ms"]))
+
+            next_tick = self.sonic_tick + 1
+            do_render = (k == open_loop_sonic_ticks - 1) or (render_every > 0 and (next_tick % render_every == 0))
+            self._apply_targets_and_step_physics(
+                wbc_out["body_q_target_hw_29"],
+                lh_rad_6,
+                rh_rad_6,
+                render=do_render,
+            )
+
+            st_after = self._read_raw_state()
+            tac_max_tick = float(np.max(st_after["tactile_10"]))
+            active_f = int(np.sum(st_after["tactile_10"] > 0.05))
+            lift_tick = float(st_after["bottle_pos"][2] - self._bottle_init_pos[2])
+            p_bc = compute_bottle_point_world(st_after["bottle_pos"], st_after["bottle_quat_xyzw"], BOTTLE_CENTER_LOCAL_Z)
+            d_plate_xy = float(np.linalg.norm(p_bc[:2] - st_after["plate_pos"][:2]))
+            in_plate_now = bool(d_plate_xy <= PLATE_ACCEPT_RADIUS_M and st_after["bottle_pos"][2] >= 0.72)
+            max_lift = max(max_lift, lift_tick)
+            max_tac_n = max(max_tac_n, tac_max_tick)
+
+            if st_after["up_z"] < 0.55 or st_after["root_pos"][2] < 0.45:
+                fell = True
+            crush_tick = bool(crush_force_limit_n > 0.0 and tac_max_tick > crush_force_limit_n)
+            if crush_tick:
+                crush_any = True
+
+            if cur_step_rec is not None:
+                cur_step_rec["lift_m"] = max(cur_step_rec["lift_m"], lift_tick)
+                cur_step_rec["max_tac_n"] = max(cur_step_rec["max_tac_n"], tac_max_tick)
+                cur_step_rec["active_fingers"] = max(cur_step_rec["active_fingers"], active_f)
+                cur_step_rec["in_plate_now"] = in_plate_now
+                cur_step_rec["fallen"] = cur_step_rec["fallen"] or fell
+                cur_step_rec["crush_violated"] = cur_step_rec["crush_violated"] or crush_tick
+
+            if on_tick is not None and do_render:
+                step_info = {
+                    "sonic_ms": float(wbc_out["timing_ms"]["total_ms"]),
+                    "hand_target_norm_12": hand_cmd_norm_12,
+                    "hand_delta_l2": float(np.linalg.norm(cur_a_exec_18[:12] - a_ref_hand_12)),
+                    "wrist_delta_l2": float(np.linalg.norm(delta_wrist_6)),
+                    "tactile_max_n": tac_max_tick,
+                    "crush_violated": crush_tick,
+                    "fallen": fell,
+                }
+                on_tick(self.sonic_tick, st_after, step_info)
+
+            if fell or crush_tick:
+                break
+
+        obs = self.get_vla_observation(include_third_person=include_third_person)
+        obs["chunk_stats"] = {
+            "sonic_ticks_executed": len(sonic_ms_list),
+            "sonic_ms_mean": float(np.mean(sonic_ms_list)) if sonic_ms_list else 0.0,
+            "sonic_ms_max": float(np.max(sonic_ms_list)) if sonic_ms_list else 0.0,
+            "fallen": fell,
+            "crush_violated": crush_any,
+        }
+        chunk_info = {
+            "step_records": step_records,
+            "max_bottle_lift_m": max_lift,
+            "max_tactile_n": max_tac_n,
+            "fallen": fell,
+            "crush_violated": crush_any,
+        }
+        return obs, chunk_info
 
     def check_hand_mimic_error(self) -> float:
         """Verify 10 distal mimic joints follow active proximal joints per HAND_MIMIC_RATIOS."""

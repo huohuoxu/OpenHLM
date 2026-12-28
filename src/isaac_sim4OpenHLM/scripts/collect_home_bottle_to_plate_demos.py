@@ -204,6 +204,7 @@ def run_expert_episode(
     rw_frames_30: list[np.ndarray] = []
     states_30: list[np.ndarray] = []
     actions_30: list[np.ndarray] = []
+    tactile_30: list[np.ndarray] = []
     video_frames: list[np.ndarray] = []
 
     prev_yaw = float(raw0["yaw"])
@@ -247,6 +248,7 @@ def run_expert_episode(
             root_meas_3 = np.array([raw["roll"], raw["pitch"], yaw_vel], dtype=np.float32)
             state_46 = pack_dual46_state(raw["body_q_hw"], raw["hand_norm_12"], root_meas_3)
             states_30.append(state_46)
+            tactile_30.append(np.asarray(raw["tactile_10"], dtype=np.float32).copy())
 
             if record_video and (len(states_30) - 1) % max(1, video_stride_30hz) == 0:
                 tp_raw = env._read_camera_rgb("third_person_camera")
@@ -307,7 +309,7 @@ def run_expert_episode(
     wall_s = time.perf_counter() - t0_wall
 
     # Safety: ensure equal lengths
-    n30 = min(len(head_frames_30), len(states_30), len(actions_30))
+    n30 = min(len(head_frames_30), len(states_30), len(actions_30), len(tactile_30))
     return {
         "sample": sample,
         "gate": gate,
@@ -329,6 +331,8 @@ def run_expert_episode(
         "right_wrist_image": np.stack(rw_frames_30[:n30], axis=0) if n30 > 0 else np.zeros((0, 224, 224, 3), np.uint8),
         "state": np.stack(states_30[:n30], axis=0).astype(np.float32) if n30 > 0 else np.zeros((0, 46), np.float32),
         "actions": np.stack(actions_30[:n30], axis=0).astype(np.float32) if n30 > 0 else np.zeros((0, 46), np.float32),
+        "tactile_10": np.stack(tactile_30[:n30], axis=0).astype(np.float32) if n30 > 0 else np.zeros((0, 10), np.float32),
+        "tactile_max_n": round(float(np.max(tactile_30[:n30])) if n30 > 0 else 0.0, 4),
         "video_frames": video_frames,
     }
 
@@ -426,6 +430,7 @@ def save_episode_npz(ep_path: Path, ep_res: dict[str, Any], prompt: str, episode
         right_wrist_image=ep_res["right_wrist_image"],
         state=ep_res["state"],
         actions=ep_res["actions"],
+        tactile_10=ep_res["tactile_10"],
         action_loss_mask=MASK_WBT_46,
         prompt=np.array(prompt),
         metadata_json=np.array(json.dumps(meta, ensure_ascii=False)),

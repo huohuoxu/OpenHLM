@@ -43,6 +43,15 @@ parser.add_argument("--settle_ticks", type=int, default=45)
 parser.add_argument("--blend_frames", type=int, default=5)
 parser.add_argument("--video_stride", type=int, default=2, help="Record 1 frame every N 50Hz ticks (2 -> 25.0 fps real-time)")
 parser.add_argument("--exp_name", type=str, default="eval_s3_sim_home_10trials")
+parser.add_argument("--residual_ckpt", type=str, default="", help="Optional Stage-2 18-D tactile residual PPO checkpoint (.pt)")
+parser.add_argument("--ablate_zero_rlt", action="store_true", default=False, help="Force e_rl=0 during residual inference (ablation)")
+parser.add_argument("--policy_stride_ticks", type=int, default=5, help="Residual policy tick stride over 50 Hz sensor window")
+parser.add_argument("--contact_challenge", action="store_true", default=False, help="Enable deterministic low-friction/mass + crush-limit challenge")
+parser.add_argument("--friction_min", type=float, default=0.42)
+parser.add_argument("--friction_max", type=float, default=0.85)
+parser.add_argument("--mass_min", type=float, default=0.12)
+parser.add_argument("--mass_max", type=float, default=0.34)
+parser.add_argument("--crush_force_limit_n", type=float, default=52.0, help="Crush force violation threshold (N) when --contact_challenge is set")
 parser.add_argument(
     "--out_dir",
     type=str,
@@ -55,6 +64,13 @@ simulation_app = app_launcher.app
 
 import cv2
 import numpy as np
+import torch
+
+from isaac_sim4OpenHLM.controllers.tactile_residual_ppo import (
+    WRIST_HW_IDX_6,
+    TactileSensorWindow28D,
+    load_residual_policy_checkpoint,
+)
 
 from isaac_sim4OpenHLM.clients.openpi_ws_client import (
     OpenPIWebsocketClient,
@@ -177,6 +193,16 @@ def main() -> int:
     env = G1TableShelfEvalEnv(env_cfg)
     client = OpenPIWebsocketClient(host=args_cli.host, port=args_cli.port, timeout_s=180.0, retries=60)
     sampler = StratifiedHomeResetSampler(num_episodes=args_cli.num_trials, seed=args_cli.seed)
+    res_policy = None
+    tac_window = None
+    if args_cli.residual_ckpt:
+        res_policy, tac_norm, _ = load_residual_policy_checkpoint(
+            args_cli.residual_ckpt,
+            device=args_cli.device,
+            override_ablate_zero_rlt=True if args_cli.ablate_zero_rlt else None,
+        )
+        tac_window = TactileSensorWindow28D(tac_norm, window_len=16)
+        print(f"=== Loaded Stage-2 18D Tactile Residual Policy: {args_cli.residual_ckpt} (ablate_zero_rlt={res_policy.ablate_zero_rlt}) ===", flush=True)
 
     summary_path = out_dir / "summary.json"
     cached_by_idx: dict[int, dict[str, Any]] = {}
@@ -211,7 +237,16 @@ def main() -> int:
             "success_rate": round(p_cnt / max(1, n_done), 4),
             "not_fallen_count": sum(1 for r in ordered if r["gate"]["not_fallen"]),
             "lifted_count": sum(1 for r in ordered if r["max_bottle_lift_m"] >= 0.04),
+            "contact_challenge": bool(args_cli.contact_challenge),
+            "crush_force_limit_n": float(args_cli.crush_force_limit_n) if args_cli.contact_challenge else 0.0,
+            "residual_ckpt": args_cli.residual_ckpt,
+            "ablate_zero_rlt": bool(res_policy.ablate_zero_rlt) if res_policy is not None else False,
+            "clean_no_crush_passed_count": sum(1 for r in ordered if r.get("clean_no_crush_passed", r["gate"]["passed"])),
+            "clean_no_crush_success_rate": round(sum(1 for r in ordered if r.get("clean_no_crush_passed", r["gate"]["passed"])) / max(1, n_done), 4),
+            "crush_violated_count": sum(1 for r in ordered if r.get("crush_violated", False)),
+            "dropped_after_lift_count": sum(1 for r in ordered if r.get("dropped_after_lift", False)),
             "mean_max_lift_m": round(float(np.mean([r["max_bottle_lift_m"] for r in ordered])), 4) if ordered else 0.0,
+            "mean_max_tactile_n": round(float(np.mean([r.get("max_tactile_n", 0.0) for r in ordered])), 2) if ordered else 0.0,
             "trials": ordered,
         }
         tmp_sum = summary_path.with_suffix(".tmp.json")
@@ -228,6 +263,17 @@ def main() -> int:
                 rec = results_by_idx[t_idx]
                 print(f"  [Trial {t_idx:02d}] Resumed cached result: passed={rec['gate']['passed']}", flush=True)
                 continue
+            # Optional deterministic Contact-Challenge physics perturbation (same seed+trial across all 3 methods!)
+            if args_cli.contact_challenge:
+                rng_tr = np.random.default_rng(int(args_cli.seed) * 1000 + int(t_idx))
+                b_fric = float(rng_tr.uniform(args_cli.friction_min, args_cli.friction_max))
+                b_mass = float(rng_tr.uniform(args_cli.mass_min, args_cli.mass_max))
+                crush_limit = float(args_cli.crush_force_limit_n)
+            else:
+                b_fric = None
+                b_mass = None
+                crush_limit = 0.0
+            phys_info = env.set_bottle_physics_challenge(friction=b_fric, mass_kg=b_mass)
             # Reset scene & settle into upright SONIC IDLE pose matching training distribution
             env.reset(settle_ticks=1, reset_overrides=smp.to_reset_overrides())
             hold_body = np.tile(SONIC_PLANNER_IDLE_HW_29.reshape(1, 29), (max(55, args_cli.settle_ticks + 5), 1))
@@ -242,6 +288,9 @@ def main() -> int:
             env.scene.update(env.cfg.physics_dt)
             env.sonic_tick = 0
             env._last_obs_tick = 0
+            if tac_window is not None:
+                st0_tac = env._read_raw_state()
+                tac_window.reset(st0_tac["tactile_10"], st0_tac["hand_norm_12"], st0_tac["body_q_hw"][list(WRIST_HW_IDX_6)])
             obs = env.get_vla_observation(include_third_person=True)
             video_stride = max(1, int(args_cli.video_stride))
             video_fps = 50.0 / float(video_stride)
@@ -251,6 +300,12 @@ def main() -> int:
             fell = False
             any_fallen = False
             max_lift = 0.0
+            max_tactile_n = 0.0
+            crush_violated = False
+            lifted_ever = False
+            dropped_after_lift = False
+            hand_delta_list: list[float] = []
+            wrist_delta_list: list[float] = []
             min_up_z = obs["metrics"]["up_z"]
             vla_ms_list: list[float] = []
             in_tray_hold_chunks = 0
@@ -272,14 +327,25 @@ def main() -> int:
                 vla_ms_list.append(vla_ms)
 
                 actions_46 = np.asarray(resp["actions"], dtype=np.float32)
+                e_rl_np = np.asarray(resp.get("rl_token", np.zeros(64, dtype=np.float32)), dtype=np.float32).reshape(64)
                 ticks_this = min(args_cli.open_loop_sonic_ticks, args_cli.max_sonic_ticks - c_idx * args_cli.open_loop_sonic_ticks)
 
                 def _cb(tick_id: int, st_after: dict[str, Any], info: dict[str, Any]) -> None:
-                    nonlocal any_fallen
+                    nonlocal any_fallen, max_tactile_n, crush_violated, lifted_ever, dropped_after_lift
                     if info["fallen"]:
                         any_fallen = True
+                    tac_m = float(np.max(st_after["tactile_10"]))
+                    max_tactile_n = max(max_tactile_n, tac_m)
+                    if crush_limit > 0.0 and tac_m > crush_limit:
+                        crush_violated = True
+                    lift_now = float(st_after["bottle_pos"][2] - env._bottle_init_pos[2])
+                    if lift_now >= 0.06:
+                        lifted_ever = True
+                    p_bc = compute_bottle_point_world(st_after["bottle_pos"], st_after["bottle_quat_xyzw"], BOTTLE_CENTER_LOCAL_Z)
+                    d_plate = float(np.linalg.norm(p_bc[:2] - st_after["plate_pos"][:2]))
+                    if lifted_ever and lift_now < 0.025 and d_plate > 0.14:
+                        dropped_after_lift = True
                     if tick_id % video_stride == 0:
-                        p_bc = compute_bottle_point_world(st_after["bottle_pos"], st_after["bottle_quat_xyzw"], BOTTLE_CENTER_LOCAL_Z)
                         snap = {
                             "head_image_left": env._read_camera_rgb("head_camera"),
                             "left_wrist_image": env._read_camera_rgb("left_wrist_camera"),
@@ -288,23 +354,59 @@ def main() -> int:
                             "metrics": {
                                 "sim_time_s": tick_id * env.control_dt,
                                 "up_z": st_after["up_z"],
-                                "bottle_lift_m": float(st_after["bottle_pos"][2] - env._bottle_init_pos[2]),
-                                "bottle_to_plate_xy_m": float(np.linalg.norm(p_bc[:2] - st_after["plate_pos"][:2])),
+                                "bottle_lift_m": lift_now,
+                                "bottle_to_plate_xy_m": d_plate,
                                 "hand_norm_12": st_after["hand_norm_12"].tolist(),
-                                "tactile_max_n": float(np.max(st_after["tactile_10"])),
+                                "tactile_max_n": tac_m,
                             },
                         }
-                        hud = f"Trial {t_idx} ({smp.label}) | Chunk {c_idx+1}/{num_chunks} | t={tick_id * env.control_dt:.2f}s | VLA={vla_ms:.0f}ms | {video_fps:.1f}fps"
+                        dh = info.get("hand_delta_l2", 0.0)
+                        dw = info.get("wrist_delta_l2", 0.0)
+                        extra_hud = f" | dH={dh:.2f} dW={dw:.2f}" if res_policy is not None else ""
+                        chal_hud = f" | mu={phys_info['friction']:.2f} m={phys_info['mass_kg']:.2f}kg" if args_cli.contact_challenge else ""
+                        hud = f"T{t_idx} ({smp.label}) | t={tick_id * env.control_dt:.1f}s | F={tac_m:4.1f}N{extra_hud}{chal_hud}"
                         frames.append(_compose_4view(snap, hud))
 
-                obs = env.step_vla_chunk(
-                    actions_46,
-                    open_loop_sonic_ticks=ticks_this,
-                    chunk_fps=30.0,
-                    blend_frames=args_cli.blend_frames,
-                    render_every=video_stride,
-                    on_tick=_cb,
-                )
+                if res_policy is not None and tac_window is not None:
+                    def _eval_pol_fn(tac_win_np: np.ndarray, a_ref_18: np.ndarray, _st_b: dict[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+                        with torch.no_grad():
+                            a_t, _, _, _, _ = res_policy.act(
+                                torch.from_numpy(e_rl_np)[None].to(args_cli.device),
+                                torch.from_numpy(tac_win_np)[None].to(args_cli.device),
+                                torch.from_numpy(a_ref_18)[None].to(args_cli.device),
+                                deterministic=True,
+                                apply_ref_dropout=False,
+                            )
+                        a_np = a_t[0].cpu().numpy().astype(np.float32)
+                        hand_delta_list.append(float(np.linalg.norm(a_np[:12] - a_ref_18[:12])))
+                        wrist_delta_list.append(float(np.linalg.norm(a_np[12:] - a_ref_18[12:])))
+                        return a_np, {}
+
+                    obs, ch_info = env.step_vla_chunk_with_tactile_policy(
+                        actions_46,
+                        tac_window=tac_window,
+                        policy_fn=_eval_pol_fn,
+                        open_loop_sonic_ticks=ticks_this,
+                        policy_stride_ticks=args_cli.policy_stride_ticks,
+                        chunk_fps=30.0,
+                        blend_frames=args_cli.blend_frames,
+                        crush_force_limit_n=0.0,  # record crush_violated without aborting video mid-eval
+                        render_every=video_stride,
+                        include_third_person=True,
+                        on_tick=_cb,
+                    )
+                    max_tactile_n = max(max_tactile_n, float(ch_info["max_tactile_n"]))
+                    if crush_limit > 0.0 and float(ch_info["max_tactile_n"]) > crush_limit:
+                        crush_violated = True
+                else:
+                    obs = env.step_vla_chunk(
+                        actions_46,
+                        open_loop_sonic_ticks=ticks_this,
+                        chunk_fps=30.0,
+                        blend_frames=args_cli.blend_frames,
+                        render_every=video_stride,
+                        on_tick=_cb,
+                    )
                 m = obs["metrics"]
                 max_lift = max(max_lift, float(m["bottle_lift_m"]))
                 min_up_z = min(min_up_z, float(m["up_z"]))
@@ -339,6 +441,14 @@ def main() -> int:
                 "sample": smp.to_dict(),
                 "gate": gate,
                 "max_bottle_lift_m": round(max_lift, 4),
+                "max_tactile_n": round(max_tactile_n, 2),
+                "crush_violated": bool(crush_violated),
+                "clean_no_crush_passed": bool(gate["passed"] and (not crush_violated)),
+                "dropped_after_lift": bool(dropped_after_lift),
+                "bottle_friction": phys_info["friction"],
+                "bottle_mass_kg": phys_info["mass_kg"],
+                "mean_hand_delta_l2": round(float(np.mean(hand_delta_list)), 4) if hand_delta_list else 0.0,
+                "mean_wrist_delta_l2": round(float(np.mean(wrist_delta_list)), 4) if wrist_delta_list else 0.0,
                 "min_up_z": round(min_up_z, 4),
                 "sim_duration_s": round(env.sonic_tick * env.control_dt, 2),
                 "vla_ms_mean": round(float(np.mean(vla_ms_list)), 1) if vla_ms_list else 0.0,
