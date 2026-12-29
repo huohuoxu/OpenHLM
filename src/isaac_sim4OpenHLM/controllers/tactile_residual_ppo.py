@@ -207,6 +207,7 @@ class TactileResidualActorCritic18D(nn.Module):
         )
         # Gentle near-prior initialization of final actor layer (NOT zero-locked; full gradient flows)
         nn.init.normal_(self.actor_mlp[-1].weight, mean=0.0, std=0.01)
+        self.residual_scale = 0.1  # Unconstrained output conditioning (zero hard clip)
         nn.init.zeros_(self.actor_mlp[-1].bias)
 
         self.critic_mlp = nn.Sequential(
@@ -237,12 +238,15 @@ class TactileResidualActorCritic18D(nn.Module):
     ) -> Tensor:
         e_eff = self._effective_rlt(e_rl)
         h_tac = self.tac_encoder(tac_window)
-        a_ref_in = a_ref_18.float()
+        a_ref_base = a_ref_18.float()
+        a_ref_in = a_ref_base
         if drop_mask is not None:
-            # drop_mask: [B, 1] bool where True = dropped (zeroed)
-            a_ref_in = torch.where(drop_mask, torch.zeros_like(a_ref_in), a_ref_in)
+            # Reference Action Dropout zeros a_ref_18 in the MLP input ONLY while preserving
+            # the residual prior anchor `a_ref_18 + delta_theta(...)` so dropped/undropped paths
+            # share the exact same zero-residual prior without causing anchor/KL conflict.
+            a_ref_in = torch.where(drop_mask, torch.zeros_like(a_ref_base), a_ref_base)
         inp = torch.cat([e_eff, h_tac, a_ref_in], dim=-1)
-        return a_ref_in + self.actor_mlp(inp)
+        return a_ref_base + self.residual_scale * self.actor_mlp(inp)
 
     def forward_value(self, e_rl: Tensor, tac_window: Tensor, a_ref_18: Tensor) -> Tensor:
         e_eff = self._effective_rlt(e_rl)
@@ -365,7 +369,7 @@ class AnchoredPPOTrainer:
         self,
         policy: TactileResidualActorCritic18D,
         *,
-        lr: float = 3e-4,
+        lr: float = 5e-5,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
         clip_eps: float = 0.2,
@@ -374,7 +378,8 @@ class AnchoredPPOTrainer:
         anchor_coef: float = 0.25,
         ppo_epochs: int = 4,
         minibatch_size: int = 64,
-        max_grad_norm: float = 1.0,
+        max_grad_norm: float = 0.5,
+        target_kl: float = 0.08,
         device: str = "cuda",
     ):
         self.policy = policy.to(device)
@@ -388,6 +393,7 @@ class AnchoredPPOTrainer:
         self.ppo_epochs = int(ppo_epochs)
         self.minibatch_size = int(minibatch_size)
         self.max_grad_norm = float(max_grad_norm)
+        self.target_kl = float(target_kl)
 
         self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=lr, weight_decay=1e-4)
         # Weight matrix W balancing [0,1] finger scale (1.0) and radian wrist scale (2.0)
@@ -426,6 +432,8 @@ class AnchoredPPOTrainer:
         steps = 0
 
         for _ in range(self.ppo_epochs):
+            ep_kl_sum = 0.0
+            ep_steps = 0
             perm = torch.randperm(n, device=self.device)
             for start in range(0, n, self.minibatch_size):
                 idx = perm[start : start + self.minibatch_size]
@@ -467,7 +475,11 @@ class AnchoredPPOTrainer:
                     stats["approx_kl"] += float(approx_kl.item())
                     stats["mean_std_hand"] += float(std_now[:12].mean().item())
                     stats["mean_std_wrist"] += float(std_now[12:].mean().item())
+                    ep_kl_sum += float(approx_kl.item())
+                    ep_steps += 1
                 steps += 1
+            if self.target_kl > 0.0 and ep_steps > 0 and (ep_kl_sum / ep_steps) > 1.5 * self.target_kl:
+                break
 
         if steps > 0:
             for k in stats:

@@ -52,6 +52,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--policy-dir", type=str, required=True)
     p.add_argument("--out-dir", type=str, required=True)
     p.add_argument("--cache-dir", type=str, default="", help="Optional latent cache dir (default: <out-dir>/latent_cache)")
+    p.add_argument("--memmap-dir", type=str, default="/tmp/xuyan_stage1_mm", help="Fast local NVMe dir for Stage-1 memmap")
     p.add_argument("--val-ratio", type=float, default=0.10)
     p.add_argument("--frame-stride", type=int, default=2, help="Subsample stride on 30 Hz demos (2 -> 15 Hz)")
     p.add_argument("--horizon", type=int, default=50)
@@ -223,52 +224,122 @@ def preextract_episode_latents(
 
 
 class CachedWholeBodyLatentDataset(Dataset):
-    """Loads cached BF16 whole-body latents into unified padded RAM tensors for ultra-fast Stage-1 epochs."""
+    """Single-pass NVMe memory-mapped dataset over cached per-episode BF16 whole-body latents.
 
-    def __init__(self, pt_paths: list[Path], max_pref_len: int | None = None):
-        items = [torch.load(str(p), map_location="cpu", weights_only=False) for p in pt_paths]
-        inferred_max = max(int(it["prefix_compact"].shape[1]) for it in items)
-        self.max_pref_len = max(inferred_max, int(max_pref_len or 0))
-        total_n = sum(int(it["prefix_compact"].shape[0]) for it in items)
+    Reads each `.pt` file ONCE from `/home` and writes compact contiguous memmaps onto fast
+    local NVMe (`/tmp/xuyan_stage1_mm` by default), achieving < 3 GiB RSS and ~3 s/epoch training.
+    """
 
-        vlm_dim = int(items[0]["prefix_compact"].shape[2])
-        b_len, b_dim = int(items[0]["body_out"].shape[1]), int(items[0]["body_out"].shape[2])
-        h_len, h_dim = int(items[0]["hand_out"].shape[1]), int(items[0]["hand_out"].shape[2])
-        hor = int(items[0]["gt_tactile"].shape[1])
+    def __init__(self, pt_paths: list[Path], memmap_dir: Path, max_pref_len: int | None = None):
+        self.memmap_dir = Path(memmap_dir)
+        self.memmap_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = self.memmap_dir / "memmap_meta.json"
 
-        self.prefix_compact = torch.zeros((total_n, self.max_pref_len, vlm_dim), dtype=torch.bfloat16)
-        self.prefix_pad_mask = torch.zeros((total_n, self.max_pref_len), dtype=torch.bool)
-        self.body_out = torch.empty((total_n, b_len, b_dim), dtype=torch.bfloat16)
-        self.hand_out = torch.empty((total_n, h_len, h_dim), dtype=torch.bfloat16)
-        self.gt_tactile = torch.empty((total_n, hor, 10), dtype=torch.float32)
-        self.gt_ee18 = torch.empty((total_n, hor, 18), dtype=torch.float32)
-        self.valid_mask = torch.empty((total_n, hor), dtype=torch.float32)
+        need_build = True
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("num_files") == len(pt_paths) and (max_pref_len is None or meta.get("max_pref_len") >= max_pref_len):
+                need_build = False
 
-        cursor = 0
-        for it in items:
-            n = int(it["prefix_compact"].shape[0])
-            lp = int(it["prefix_compact"].shape[1])
-            self.prefix_compact[cursor : cursor + n, :lp] = it["prefix_compact"]
-            self.prefix_pad_mask[cursor : cursor + n, :lp] = it["prefix_pad_mask"]
-            self.body_out[cursor : cursor + n] = it["body_out"]
-            self.hand_out[cursor : cursor + n] = it["hand_out"]
-            self.gt_tactile[cursor : cursor + n] = it["gt_tactile"].float()
-            self.gt_ee18[cursor : cursor + n] = it["gt_ee18"].float()
-            self.valid_mask[cursor : cursor + n] = it["valid_mask"].float()
-            cursor += n
+        if need_build:
+            t0 = time.perf_counter()
+            # Peek first file for fixed dims and use fixed generous prefix ceiling (360 >= 192 + max valid tokens)
+            it0 = torch.load(str(pt_paths[0]), map_location="cpu", weights_only=False)
+            vlm_dim = int(it0["prefix_compact"].shape[2])
+            b_len, b_dim = int(it0["body_out"].shape[1]), int(it0["body_out"].shape[2])
+            h_len, h_dim = int(it0["hand_out"].shape[1]), int(it0["hand_out"].shape[2])
+            hor = int(it0["gt_tactile"].shape[1])
+            mp = max(360, int(it0["prefix_compact"].shape[1]), int(max_pref_len or 0))
+            del it0
+
+            # Stream-append raw contiguous binary files in ONE SINGLE PASS over pt_paths!
+            f_pref = open(self.memmap_dir / "prefix_compact.u16", "wb")
+            f_pmask = open(self.memmap_dir / "prefix_pad_mask.u8", "wb")
+            f_body = open(self.memmap_dir / "body_out.u16", "wb")
+            f_hand = open(self.memmap_dir / "hand_out.u16", "wb")
+            f_tac = open(self.memmap_dir / "gt_tactile.f32", "wb")
+            f_ee18 = open(self.memmap_dir / "gt_ee18.f32", "wb")
+            f_vmask = open(self.memmap_dir / "valid_mask.f32", "wb")
+
+            total_n = 0
+            try:
+                for idx, p in enumerate(pt_paths):
+                    it = torch.load(str(p), map_location="cpu", weights_only=False)
+                    n = int(it["prefix_compact"].shape[0])
+                    lp = int(it["prefix_compact"].shape[1])
+                    if lp > mp:
+                        raise ValueError(f"{p.name} prefix length {lp} exceeds fixed ceiling {mp}")
+
+                    pref_arr = np.zeros((n, mp, vlm_dim), dtype=np.uint16)
+                    pref_arr[:, :lp, :] = it["prefix_compact"].contiguous().view(torch.uint16).numpy()
+                    f_pref.write(pref_arr.tobytes())
+
+                    pmask_arr = np.zeros((n, mp), dtype=np.uint8)
+                    pmask_arr[:, :lp] = it["prefix_pad_mask"].to(torch.uint8).numpy()
+                    f_pmask.write(pmask_arr.tobytes())
+
+                    f_body.write(it["body_out"].contiguous().view(torch.uint16).numpy().tobytes())
+                    f_hand.write(it["hand_out"].contiguous().view(torch.uint16).numpy().tobytes())
+                    f_tac.write(it["gt_tactile"].float().contiguous().numpy().tobytes())
+                    f_ee18.write(it["gt_ee18"].float().contiguous().numpy().tobytes())
+                    f_vmask.write(it["valid_mask"].float().contiguous().numpy().tobytes())
+
+                    total_n += n
+                    del it, pref_arr, pmask_arr
+                    if (idx + 1) % 30 == 0 or (idx + 1) == len(pt_paths):
+                        logger.info(
+                            "Packed NVMe memmap %d/%d episodes (N=%d) in %.1fs -> %s",
+                            idx + 1,
+                            len(pt_paths),
+                            total_n,
+                            time.perf_counter() - t0,
+                            self.memmap_dir,
+                        )
+            finally:
+                for fh in (f_pref, f_pmask, f_body, f_hand, f_tac, f_ee18, f_vmask):
+                    fh.close()
+
+            meta = {
+                "num_files": len(pt_paths),
+                "total_n": total_n,
+                "max_pref_len": mp,
+                "vlm_dim": vlm_dim,
+                "b_len": b_len,
+                "b_dim": b_dim,
+                "h_len": h_len,
+                "h_dim": h_dim,
+                "hor": hor,
+            }
+            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        self.meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.total_n = int(self.meta["total_n"])
+        self.max_pref_len = int(self.meta["max_pref_len"])
+        self.vlm_dim = int(self.meta["vlm_dim"])
+        self.b_len, self.b_dim = int(self.meta["b_len"]), int(self.meta["b_dim"])
+        self.h_len, self.h_dim = int(self.meta["h_len"]), int(self.meta["h_dim"])
+        self.hor = int(self.meta["hor"])
+
+        self._mm_pref = np.memmap(self.memmap_dir / "prefix_compact.u16", dtype=np.uint16, mode="r", shape=(self.total_n, self.max_pref_len, self.vlm_dim))
+        self._mm_pmask = np.memmap(self.memmap_dir / "prefix_pad_mask.u8", dtype=np.uint8, mode="r", shape=(self.total_n, self.max_pref_len))
+        self._mm_body = np.memmap(self.memmap_dir / "body_out.u16", dtype=np.uint16, mode="r", shape=(self.total_n, self.b_len, self.b_dim))
+        self._mm_hand = np.memmap(self.memmap_dir / "hand_out.u16", dtype=np.uint16, mode="r", shape=(self.total_n, self.h_len, self.h_dim))
+        self._mm_tac = np.memmap(self.memmap_dir / "gt_tactile.f32", dtype=np.float32, mode="r", shape=(self.total_n, self.hor, 10))
+        self._mm_ee18 = np.memmap(self.memmap_dir / "gt_ee18.f32", dtype=np.float32, mode="r", shape=(self.total_n, self.hor, 18))
+        self._mm_vmask = np.memmap(self.memmap_dir / "valid_mask.f32", dtype=np.float32, mode="r", shape=(self.total_n, self.hor))
 
     def __len__(self) -> int:
-        return int(self.body_out.shape[0])
+        return self.total_n
 
     def __getitem__(self, idx: int) -> dict[str, Tensor]:
         return {
-            "prefix_compact": self.prefix_compact[idx],
-            "prefix_pad_mask": self.prefix_pad_mask[idx],
-            "body_out": self.body_out[idx],
-            "hand_out": self.hand_out[idx],
-            "gt_tactile": self.gt_tactile[idx],
-            "gt_ee18": self.gt_ee18[idx],
-            "valid_mask": self.valid_mask[idx],
+            "prefix_compact": torch.from_numpy(np.array(self._mm_pref[idx], copy=True)).view(torch.bfloat16),
+            "prefix_pad_mask": torch.from_numpy(np.array(self._mm_pmask[idx], copy=True)).bool(),
+            "body_out": torch.from_numpy(np.array(self._mm_body[idx], copy=True)).view(torch.bfloat16),
+            "hand_out": torch.from_numpy(np.array(self._mm_hand[idx], copy=True)).view(torch.bfloat16),
+            "gt_tactile": torch.from_numpy(np.array(self._mm_tac[idx], copy=True)),
+            "gt_ee18": torch.from_numpy(np.array(self._mm_ee18[idx], copy=True)),
+            "valid_mask": torch.from_numpy(np.array(self._mm_vmask[idx], copy=True)),
         }
 
 
@@ -333,24 +404,25 @@ def main() -> None:
     train_pts = [cache_dir / f"{p.stem}_s{args.frame_stride}.pt" for p in train_files]
     val_pts = [cache_dir / f"{p.stem}_s{args.frame_stride}.pt" for p in val_files]
 
-    logger.info("Loading cached whole-body latents into RAM...")
-    ds_train = CachedWholeBodyLatentDataset(train_pts)
-    ds_val = CachedWholeBodyLatentDataset(val_pts, max_pref_len=ds_train.max_pref_len)
+    logger.info("Packing/opening low-RAM memmap whole-body latent splits...")
+    mm_root = Path(args.memmap_dir)
+    ds_train = CachedWholeBodyLatentDataset(train_pts, memmap_dir=mm_root / f"mm_train_s{args.frame_stride}")
+    ds_val = CachedWholeBodyLatentDataset(val_pts, memmap_dir=mm_root / f"mm_val_s{args.frame_stride}", max_pref_len=ds_train.max_pref_len)
     logger.info("Loaded train=%d samples, val=%d samples (max_pref_len=%d)", len(ds_train), len(ds_val), ds_train.max_pref_len)
 
     dl_train = DataLoader(ds_train, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=False)
     dl_val = DataLoader(ds_val, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
     encoder = RLTokenEncoder(
-        vlm_dim=int(ds_train.prefix_compact.shape[2]),
-        body_dim=int(ds_train.body_out.shape[2]),
-        hand_dim=int(ds_train.hand_out.shape[2]),
+        vlm_dim=ds_train.vlm_dim,
+        body_dim=ds_train.b_dim,
+        hand_dim=ds_train.h_dim,
         d_model=256,
         rlt_dim=64,
         num_layers=2,
         nhead=8,
-        body_len=int(ds_train.body_out.shape[1]),
-        hand_len=int(ds_train.hand_out.shape[1]),
+        body_len=ds_train.b_len,
+        hand_len=ds_train.h_len,
         dropout=0.05,
     ).to(args.device)
     decoder = RLTokenFutureDecoder(

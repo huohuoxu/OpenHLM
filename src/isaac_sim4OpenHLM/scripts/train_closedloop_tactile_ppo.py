@@ -224,7 +224,7 @@ def main() -> int:
                             torch.from_numpy(tac_win_np)[None].to(device),
                             torch.from_numpy(a_ref_18)[None].to(device),
                             deterministic=False,
-                            apply_ref_dropout=True,
+                            apply_ref_dropout=False,  # Reference Action Dropout is applied cleanly inside AnchoredPPOTrainer.update
                         )
                     a_np = a_t[0].cpu().numpy().astype(np.float32)
                     mu_np = mu_t[0].cpu().numpy().astype(np.float32)

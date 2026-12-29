@@ -630,6 +630,8 @@ class G1TableShelfEvalEnv:
         if self._bottle_default_material is not None:
             try:
                 import warp as wp
+                # PhysX setMaterialProperties expects CPU tensors matching get_material_properties().device
+                mat_dev = self._bottle_default_material.device
                 mat = self._bottle_default_material.clone()
                 if friction is not None:
                     mu_s = float(friction)
@@ -639,9 +641,10 @@ class G1TableShelfEvalEnv:
                     self._active_bottle_friction = mu_s
                 else:
                     self._active_bottle_friction = float(mat[0, 0, 0].item()) if mat.ndim == 3 else 0.70
+                env_ids_mat = torch.tensor([0], dtype=torch.int32, device=mat_dev)
                 self.bottle.root_view.set_material_properties(
                     wp.from_torch(mat.contiguous(), dtype=wp.float32),
-                    wp.from_torch(env_ids, dtype=wp.int32),
+                    wp.from_torch(env_ids_mat, dtype=wp.int32),
                 )
             except Exception:
                 pass

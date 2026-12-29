@@ -153,7 +153,7 @@ def test_stage2_28d_sensor_window_causal_cnn_and_anchored_ppo():
         assert float((m_f1 - m_f2).abs().max()) > 1e-5
 
     # 4. AnchoredPPOTrainer update with Reference Action Dropout succeeds with finite stats & gradients
-    trainer = AnchoredPPOTrainer(pol_full, ppo_epochs=2, minibatch_size=4, device="cpu")
+    trainer = AnchoredPPOTrainer(pol_full, lr=5e-5, ppo_epochs=2, minibatch_size=12, device="cpu")
     rb = RolloutBuffer()
     for t in range(12):
         e_np = np.random.randn(64).astype(np.float32)
@@ -169,3 +169,5 @@ def test_stage2_28d_sensor_window_causal_cnn_and_anchored_ppo():
         rb.add(e_np, w_np, ar_np, a_t[0].numpy(), float(lp_t[0]), float(v_t[0]), 0.5 if t == 11 else 0.0, t == 11, bool(dm_t[0, 0]))
     stats = trainer.update(rb)
     assert np.isfinite(stats["loss_total"]) and stats["loss_anchor"] >= 0.0
+    assert stats["approx_kl"] < 0.25, f"Unexpected KL explosion: {stats}"
+    assert float((m_f1 - aref).norm(dim=-1).mean()) < 0.10, "Initial policy drifted too far from Base VLA prior"

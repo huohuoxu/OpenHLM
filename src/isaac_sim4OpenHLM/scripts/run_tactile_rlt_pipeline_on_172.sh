@@ -17,10 +17,11 @@ GPU_A="${GPU_A:-6}"
 GPU_B="${GPU_B:-3}"
 PORT="${PORT:-8021}"
 NUM_DEMOS="${NUM_DEMOS:-200}"
-PPO_EPISODES="${PPO_EPISODES:-120}"
+PPO_EPISODES="${PPO_EPISODES:-48}"
 EVAL_TRIALS="${EVAL_TRIALS:-10}"
 CRUSH_LIMIT_N="${CRUSH_LIMIT_N:-52.0}"
 POLICY_CONFIG="${POLICY_CONFIG:-brainco_dual_s3_sim_home}"
+if [[ -z "${BASE_VLA_DIR:-}" && -f "/tmp/xuyan_vla_ckpt_3000/model.safetensors" ]]; then BASE_VLA_DIR="/tmp/xuyan_vla_ckpt_3000"; fi
 BASE_VLA_DIR="${BASE_VLA_DIR:-$REPO_ROOT/checkpoints/brainco_dual_s3_sim_home/s3_sim_home_bs64_3k/3000}"
 
 DATA_DIR="$REPO_ROOT/src/isaac_sim4OpenHLM/outputs/sim_home_tactile_200"
@@ -72,6 +73,11 @@ echo "========================================================================="
 EXISTING_NPZ=$(find "$DATA_DIR/npz" -maxdepth 1 -name "episode_*.npz" 2>/dev/null | wc -l || true)
 echo "[Phase 1] Existing tactile demos: ${EXISTING_NPZ}/${NUM_DEMOS}"
 if [[ "$EXISTING_NPZ" -lt "$NUM_DEMOS" ]]; then
+  MISSING_CNT=$((NUM_DEMOS - EXISTING_NPZ))
+  if [[ "$MISSING_CNT" -le 12 ]]; then
+    echo "[Phase 1] Backfilling ${MISSING_CNT} missing slot(s) on GPU $GPU_B with --max-retries-per-slot 20..."
+    run_isaac_py "$GPU_B" src/isaac_sim4OpenHLM/scripts/collect_home_bottle_to_plate_demos.py       --mode collect --num-episodes "$NUM_DEMOS" --seed 2026 --slot-start 0 --slot-end "$NUM_DEMOS"       --max-retries-per-slot 20 --out-dir "$DATA_DIR" --device cuda:0 --headless --resume       2>&1 | tee "$DATA_DIR/phase1_backfill.log"
+  else
   echo "[Phase 1] Launching 4 parallel collection shards across GPU $GPU_A & GPU $GPU_B (auto --resume)..."
   run_isaac_py "$GPU_A" src/isaac_sim4OpenHLM/scripts/collect_home_bottle_to_plate_demos.py \
     --mode collect --num-episodes "$NUM_DEMOS" --seed 2026 --slot-start 0 --slot-end 50 \
@@ -91,8 +97,12 @@ if [[ "$EXISTING_NPZ" -lt "$NUM_DEMOS" ]]; then
   P3=$!
 
   wait "$P0" "$P1" "$P2" "$P3"
+  fi
 fi
 
+if [[ -f "$DATA_DIR/tactile_dataset_audit.json" && "$EXISTING_NPZ" -ge "$NUM_DEMOS" ]]; then
+  echo "[Phase 1] Reusing passed dataset audit: $(cat "$DATA_DIR/tactile_dataset_audit.json" | tr -d '\n')"
+else
 echo "[Phase 1] Validating all ${NUM_DEMOS} tactile .npz episodes..."
 "$REPO_ROOT/src/openpi4OpenHLM/.venv/bin/python" - <<AUDIT_PY
 import glob, json, numpy as np
@@ -122,6 +132,7 @@ summary = {
 Path("${DATA_DIR}/tactile_dataset_audit.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 print("Dataset audit PASS:", json.dumps(summary))
 AUDIT_PY
+fi
 
 # -------------------------------------------------------------------------
 # PHASE 2: Stage-1 Whole-Body RL Token Encoder-Decoder Training
@@ -138,7 +149,7 @@ if [[ ! -f "$STAGE1_DIR/rlt_encoder.pt" ]] || [[ "${FORCE_STAGE1:-0}" == "1" ]];
         --policy-config "$POLICY_CONFIG" \
         --policy-dir "$BASE_VLA_DIR" \
         --out-dir "$STAGE1_DIR" \
-        --frame-stride 4 --extract-batch-size 16 \
+        --frame-stride 5 --extract-batch-size 12 \
         --epochs 60 --batch-size 128 --lr 3e-4
   ) 2>&1 | tee "$STAGE1_DIR/stage1_train.log"
 else
@@ -164,7 +175,8 @@ echo "[Server] Starting Frozen VLA + RL Token server on GPU $GPU_A port $PORT...
 ) > "$SRV_LOG" 2>&1 &
 SRV_PID=$!
 
-for i in $(seq 1 240); do
+SRV_READY=0
+for i in $(seq 1 900); do
   if ! kill -0 "$SRV_PID" 2>/dev/null; then
     echo "ERROR: VLA+RLT server exited early! Tail of $SRV_LOG:"
     tail -n 30 "$SRV_LOG"
@@ -172,10 +184,16 @@ for i in $(seq 1 240); do
   fi
   if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PORT), 1); s.close()" 2>/dev/null; then
     echo "[Server] VLA + RL Token server ready on 127.0.0.1:$PORT after ${i}s"
+    SRV_READY=1
     break
   fi
   sleep 1
 done
+if [[ "$SRV_READY" != "1" ]]; then
+  echo "ERROR: VLA+RLT server did not bind port $PORT within 900s! Tail of $SRV_LOG:"
+  tail -n 30 "$SRV_LOG"
+  exit 1
+fi
 
 # -------------------------------------------------------------------------
 # PHASE 3: Stage-2 True Camera-Rendered Closed-Loop 18D Anchored PPO
@@ -187,9 +205,10 @@ if [[ ! -f "$STAGE2_FULL_DIR/best.pt" ]] || [[ "${FORCE_STAGE2:-0}" == "1" ]]; t
     --host 127.0.0.1 --port "$PORT" \
     --tactile_calib "$STAGE1_DIR/tactile_calib.json" \
     --save_dir "$STAGE2_FULL_DIR" \
-    --num_episodes "$PPO_EPISODES" --update_every_episodes 6 \
+    --num_episodes "$PPO_EPISODES" --update_every_episodes 4 --ppo_epochs 4 --anchor_coef 0.20 --lr 5e-5 --max_sonic_ticks 900 \
     --contact_challenge_prob 0.60 --crush_force_limit_n "$CRUSH_LIMIT_N" \
     --seed 4026 2>&1 | tee "$STAGE2_FULL_DIR/stage2_full_ppo.log"
+  test -f "$STAGE2_FULL_DIR/best.pt" || { echo "ERROR: Phase 3A did not produce best.pt!"; exit 1; }
 else
   echo "[Phase 3A] Reusing existing $STAGE2_FULL_DIR/best.pt"
 fi
@@ -202,9 +221,10 @@ if [[ ! -f "$STAGE2_ABL_DIR/best.pt" ]] || [[ "${FORCE_STAGE2:-0}" == "1" ]]; th
     --tactile_calib "$STAGE1_DIR/tactile_calib.json" \
     --save_dir "$STAGE2_ABL_DIR" \
     --ablate_zero_rlt \
-    --num_episodes "$PPO_EPISODES" --update_every_episodes 6 \
+    --num_episodes "$PPO_EPISODES" --update_every_episodes 4 --ppo_epochs 4 --anchor_coef 0.20 --lr 5e-5 --max_sonic_ticks 900 \
     --contact_challenge_prob 0.60 --crush_force_limit_n "$CRUSH_LIMIT_N" \
     --seed 4026 2>&1 | tee "$STAGE2_ABL_DIR/stage2_abl_ppo.log"
+  test -f "$STAGE2_ABL_DIR/best.pt" || { echo "ERROR: Phase 3B did not produce best.pt!"; exit 1; }
 else
   echo "[Phase 3B] Reusing existing $STAGE2_ABL_DIR/best.pt"
 fi

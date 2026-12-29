@@ -223,13 +223,30 @@ class OpenPIWebsocketClient:
                     time.sleep(1.0)
         raise ConnectionError(f"Could not connect to OpenPI server at ws://{host}:{port}: {last_err}")
 
+    def _reconnect(self) -> None:
+        self.close()
+        ws = _MinimalRFC6455Client(self.host, self.port, timeout_s=180.0)
+        first_msg = ws.recv_message()
+        if isinstance(first_msg, str):
+            raise RuntimeError(f"Unexpected server text handshake: {first_msg}")
+        self._ws = ws
+        self.metadata = unpackb_numpy(first_msg)
+
     def infer(self, obs_request: dict[str, Any]) -> dict[str, Any]:
         assert self._ws is not None
-        self._ws.send_binary(packb_numpy(obs_request))
-        resp = self._ws.recv_message()
-        if isinstance(resp, str):
-            raise RuntimeError(f"OpenPI policy server returned error:\n{resp}")
-        return unpackb_numpy(resp)
+        payload = packb_numpy(obs_request)
+        for attempt in range(2):
+            try:
+                self._ws.send_binary(payload)
+                resp = self._ws.recv_message()
+                if isinstance(resp, str):
+                    raise RuntimeError(f"OpenPI policy server returned error:\n{resp}")
+                return unpackb_numpy(resp)
+            except (BrokenPipeError, ConnectionError, OSError):
+                if attempt == 0:
+                    self._reconnect()
+                    continue
+                raise
 
     def close(self) -> None:
         if self._ws is not None:
