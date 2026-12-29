@@ -98,7 +98,7 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
-    # Optional multi-repo domain sampling weights (e.g., {"g1_brainco_data/g1_brainco_wbt46": 0.75, ...}).
+    # Optional multi-repo domain sampling weights (e.g., {"unifolm/g1_brainco_wbt46": 0.75, ...}).
     repo_weights: dict[str, float] | None = None
 
 
@@ -978,10 +978,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_wbt46",
+            repo_id="unifolm/g1_brainco_wbt46",
             repo_weights={
-                "g1_brainco_data/g1_brainco_wbt46": 0.50,
-                "g1_brainco_data/g1_brainco_tabletop46": 0.50,
+                "unifolm/g1_brainco_wbt46": 0.50,
+                "unifolm/g1_brainco_tabletop46": 0.50,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1028,10 +1028,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_wbt46",
+            repo_id="unifolm/g1_brainco_wbt46",
             repo_weights={
-                "g1_brainco_data/g1_brainco_wbt46": 0.75,
-                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
+                "unifolm/g1_brainco_wbt46": 0.75,
+                "unifolm/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1078,7 +1078,7 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_sim_home46",
+            repo_id="sim_generation/sim_bottle-tray_100_no-tactile",
             repo_weights=None,
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1125,7 +1125,7 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_real_teleop46",
+            repo_id="real_teleoperation/real_bottle-plate_200_no-tactile",
             repo_weights=None,
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1172,10 +1172,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_wbt46",
+            repo_id="unifolm/g1_brainco_wbt46",
             repo_weights={
-                "g1_brainco_data/g1_brainco_wbt46": 0.75,
-                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
+                "unifolm/g1_brainco_wbt46": 0.75,
+                "unifolm/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",
@@ -1224,10 +1224,10 @@ _CONFIGS = [
             loss_weight_hand=1.0,
         ),
         data=LeRobotG1BraincoDataConfig(
-            repo_id="g1_brainco_data/g1_brainco_wbt46",
+            repo_id="unifolm/g1_brainco_wbt46",
             repo_weights={
-                "g1_brainco_data/g1_brainco_wbt46": 0.75,
-                "g1_brainco_data/g1_brainco_tabletop46": 0.25,
+                "unifolm/g1_brainco_wbt46": 0.75,
+                "unifolm/g1_brainco_tabletop46": 0.25,
             },
             assets=AssetsConfig(
                 assets_dir="./assets/brainco_dual_shared",

@@ -198,7 +198,7 @@ def main(
     raw_dir: str,
     *,
     mode: Literal["wbt", "tabletop"],
-    repo_prefix: str = "xuyan",
+    repo_prefix: str = "unifolm",
     wbt_wrist_order: Literal["as_stored", "yrp_to_rpy"] = "as_stored",
     leg_root_source: Literal["state_shift", "action"] = "state_shift",
     lookahead: int = 1,
